@@ -624,7 +624,12 @@ export default function App() {
       await signInWithPopup(auth, googleProvider);
       pushToast('Signed in with Google. ₹5,00,000 virtual capital active.', 'success');
     } catch (err: any) {
-      if (err?.code !== 'auth/popup-closed-by-user') {
+      if (err?.code === 'auth/unauthorized-domain') {
+        pushToast(
+          `Authorize "${window.location.hostname}" in Firebase Console → Authentication → Settings → Authorized domains.`,
+          'error'
+        );
+      } else if (err?.code !== 'auth/popup-closed-by-user') {
         pushToast('Google Sign-In failed. Please try again.', 'error');
       }
     } finally {

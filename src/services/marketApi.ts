@@ -8,14 +8,64 @@ import type {
   StockChartResponse,
   StockFundamentals,
 } from '../types/market';
+import {
+  staticFetchLiveQuotes,
+  staticFetchMarketIndices,
+  staticFetchMarketMovers,
+  staticFetchMarketNews,
+  staticFetchMarketSentiment,
+  staticFetchStockChart,
+  staticFetchStockFundamentals,
+  staticSearchIndianStocks,
+} from './staticMarketFallback';
 
-async function fetchJson<T>(url: string): Promise<T> {
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '').replace(/\/+$/, '');
+
+// Automatically switches to client-side live feed when hosted on static platforms (e.g. GitHub Pages)
+// where Express /api/* routes are not present and VITE_API_BASE_URL is not configured.
+let staticHostDetected =
+  !API_BASE &&
+  typeof window !== 'undefined' &&
+  /\.github\.io$/i.test(window.location.hostname);
+
+class StaticHostUnavailableError extends Error {
+  constructor() {
+    super('Backend API unavailable on static host');
+  }
+}
+
+async function fetchBackendJson<T>(path: string): Promise<T> {
+  if (staticHostDetected) {
+    throw new StaticHostUnavailableError();
+  }
+  const url = `${API_BASE}${path}`;
   const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  const contentType = res.headers.get('content-type') || '';
+
+  if (res.status === 404 && !contentType.includes('application/json')) {
+    staticHostDetected = true;
+    throw new StaticHostUnavailableError();
+  }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
+    const body = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
     throw new Error(body?.error || `Market API error (${res.status})`);
   }
+  if (!contentType.includes('application/json')) {
+    staticHostDetected = true;
+    throw new StaticHostUnavailableError();
+  }
   return res.json() as Promise<T>;
+}
+
+async function withStaticFallback<T>(backendCall: () => Promise<T>, fallbackCall: () => Promise<T>): Promise<T> {
+  try {
+    return await backendCall();
+  } catch (err) {
+    if (err instanceof StaticHostUnavailableError || staticHostDetected) {
+      return fallbackCall();
+    }
+    throw err;
+  }
 }
 
 export async function fetchMarketIndices(): Promise<{
@@ -23,14 +73,22 @@ export async function fetchMarketIndices(): Promise<{
   marketStatus: MarketStatus;
   timestamp: number;
 }> {
-  return fetchJson('/api/market/indices');
+  return withStaticFallback(
+    () => fetchBackendJson('/api/market/indices'),
+    () => staticFetchMarketIndices()
+  );
 }
 
 export async function fetchLiveQuotes(symbols: string[]): Promise<LiveQuote[]> {
   if (symbols.length === 0) return [];
   const encoded = encodeURIComponent(symbols.join(','));
-  const data = await fetchJson<{ quotes: LiveQuote[] }>(`/api/market/quotes?symbols=${encoded}`);
-  return data.quotes;
+  return withStaticFallback(
+    async () => {
+      const data = await fetchBackendJson<{ quotes: LiveQuote[] }>(`/api/market/quotes?symbols=${encoded}`);
+      return data.quotes;
+    },
+    () => staticFetchLiveQuotes(symbols)
+  );
 }
 
 export async function fetchStockChart(
@@ -38,22 +96,34 @@ export async function fetchStockChart(
   range: string,
   interval: string
 ): Promise<StockChartResponse> {
-  return fetchJson(
-    `/api/market/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`
+  return withStaticFallback(
+    () =>
+      fetchBackendJson(
+        `/api/market/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`
+      ),
+    () => staticFetchStockChart(symbol, range, interval)
   );
 }
 
 export async function fetchStockFundamentals(symbol: string): Promise<StockFundamentals> {
-  return fetchJson(`/api/market/fundamentals/${encodeURIComponent(symbol)}`);
+  return withStaticFallback(
+    () => fetchBackendJson(`/api/market/fundamentals/${encodeURIComponent(symbol)}`),
+    () => staticFetchStockFundamentals(symbol)
+  );
 }
 
 export async function searchIndianStocks(query: string): Promise<SearchResultItem[]> {
   const trimmed = query.trim();
   if (!trimmed) return [];
-  const data = await fetchJson<{ results: SearchResultItem[] }>(
-    `/api/market/search?q=${encodeURIComponent(trimmed)}`
+  return withStaticFallback(
+    async () => {
+      const data = await fetchBackendJson<{ results: SearchResultItem[] }>(
+        `/api/market/search?q=${encodeURIComponent(trimmed)}`
+      );
+      return data.results;
+    },
+    () => staticSearchIndianStocks(trimmed)
   );
-  return data.results;
 }
 
 export async function fetchMarketMovers(): Promise<{
@@ -64,15 +134,26 @@ export async function fetchMarketMovers(): Promise<{
   sectors: SectorPerformance[];
   timestamp: number;
 }> {
-  return fetchJson('/api/market/movers');
+  return withStaticFallback(
+    () => fetchBackendJson('/api/market/movers'),
+    () => staticFetchMarketMovers()
+  );
 }
 
 export async function fetchMarketSentiment(): Promise<MarketSentimentResponse> {
-  return fetchJson('/api/market/sentiment');
+  return withStaticFallback(
+    () => fetchBackendJson('/api/market/sentiment'),
+    () => staticFetchMarketSentiment()
+  );
 }
 
 export async function fetchMarketNews(query?: string): Promise<NewsArticle[]> {
   const suffix = query ? `?q=${encodeURIComponent(query)}` : '';
-  const data = await fetchJson<{ articles: NewsArticle[] }>(`/api/market/news${suffix}`);
-  return data.articles;
+  return withStaticFallback(
+    async () => {
+      const data = await fetchBackendJson<{ articles: NewsArticle[] }>(`/api/market/news${suffix}`);
+      return data.articles;
+    },
+    () => staticFetchMarketNews(query)
+  );
 }
