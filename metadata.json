@@ -1,0 +1,8 @@
+{
+  "name": "StockerPro",
+  "description": "Professional Indian Stock Market Virtual Trading Simulator with real-time NSE & BSE data, interactive TradingView charts, ₹5,00,000 virtual capital, Google Sign-In, and Firestore persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

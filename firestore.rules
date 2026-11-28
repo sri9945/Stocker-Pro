@@ -1,0 +1,386 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Entity Validation Blueprints
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'photoURL',
+          'cashBalance', 'initialCapital', 'realizedPnl',
+          'totalTrades', 'winningTrades', 'brokerageEnabled',
+          'resetCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL',
+          'cashBalance', 'initialCapital', 'realizedPnl',
+          'totalTrades', 'winningTrades', 'brokerageEnabled',
+          'resetCount', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.uid == request.auth.uid && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && data.cashBalance is number && data.cashBalance >= 0 && data.cashBalance <= 10000000000
+        && data.initialCapital is number && data.initialCapital == 500000
+        && data.realizedPnl is number && data.realizedPnl >= -10000000000 && data.realizedPnl <= 10000000000
+        && data.totalTrades is number && data.totalTrades >= 0 && data.totalTrades <= 10000000
+        && data.winningTrades is number && data.winningTrades >= 0 && data.winningTrades <= data.totalTrades
+        && data.brokerageEnabled is bool
+        && data.resetCount is number && data.resetCount >= 0 && data.resetCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHolding(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'symbol', 'name', 'exchange', 'productType',
+          'quantity', 'avgPrice', 'investedValue', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'symbol', 'name', 'exchange', 'productType',
+          'quantity', 'avgPrice', 'investedValue', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userId == request.auth.uid && data.userId == userId
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && data.symbol.matches('^[A-Z0-9.\\-^&]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.exchange is string && data.exchange.size() <= 8 && data.exchange in ['NSE', 'BSE']
+        && data.productType is string && data.productType.size() <= 8 && data.productType in ['CNC', 'MIS']
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 10000000
+        && data.avgPrice is number && data.avgPrice > 0 && data.avgPrice <= 10000000
+        && data.investedValue is number && data.investedValue > 0 && data.investedValue <= 10000000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'symbol', 'name', 'exchange', 'side',
+          'orderType', 'productType', 'quantity', 'price',
+          'triggerPrice', 'charges', 'totalValue', 'realizedPnl',
+          'status', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'symbol', 'name', 'exchange', 'side',
+          'orderType', 'productType', 'quantity', 'price',
+          'triggerPrice', 'stopLossPrice', 'charges', 'totalValue', 'realizedPnl',
+          'status', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userId == request.auth.uid && data.userId == userId
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && data.symbol.matches('^[A-Z0-9.\\-^&]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.exchange is string && data.exchange.size() <= 8 && data.exchange in ['NSE', 'BSE']
+        && data.side is string && data.side.size() <= 8 && data.side in ['BUY', 'SELL']
+        && data.orderType is string && data.orderType.size() <= 8 && data.orderType in ['MARKET', 'LIMIT', 'SL', 'SL_M']
+        && data.productType is string && data.productType.size() <= 8 && data.productType in ['CNC', 'MIS']
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 10000000
+        && data.price is number && data.price >= 0 && data.price <= 10000000
+        && data.triggerPrice is number && data.triggerPrice >= 0 && data.triggerPrice <= 10000000
+        && (!('stopLossPrice' in data) || (data.stopLossPrice is number && data.stopLossPrice >= 0 && data.stopLossPrice <= 10000000))
+        && data.charges is number && data.charges >= 0 && data.charges <= 1000000
+        && data.totalValue is number && data.totalValue >= 0 && data.totalValue <= 10000000000
+        && data.realizedPnl is number && data.realizedPnl >= -10000000000 && data.realizedPnl <= 10000000000
+        && data.status is string && data.status.size() <= 16 && data.status in ['PENDING', 'EXECUTED', 'CANCELLED']
+        && data.note is string && data.note.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatchlist(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'name', 'symbols', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'name', 'symbols', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userId == request.auth.uid && data.userId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.symbols is list && data.symbols.size() <= 50
+        && (data.symbols.size() == 0 || (data.symbols[0] is string && data.symbols[0].size() >= 1 && data.symbols[0].size() <= 32))
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'displayName', 'netWorth', 'returnPercent',
+          'totalTrades', 'winRate', 'isPublic', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'netWorth', 'returnPercent',
+          'totalTrades', 'winRate', 'isPublic', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userId == request.auth.uid && data.userId == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.netWorth is number && data.netWorth >= 0 && data.netWorth <= 10000000000
+        && data.returnPercent is number && data.returnPercent >= -100 && data.returnPercent <= 100000
+        && data.totalTrades is number && data.totalTrades >= 0 && data.totalTrades <= 10000000
+        && data.winRate is number && data.winRate >= 0 && data.winRate <= 100
+        && data.isPublic is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPriceAlert(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'symbol', 'name', 'condition', 'targetPrice',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'symbol', 'name', 'condition', 'targetPrice',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userId == request.auth.uid && data.userId == userId
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && data.symbol.matches('^[A-Z0-9.\\-^&]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.condition is string && data.condition.size() <= 10 && data.condition in ['ABOVE', 'BELOW']
+        && data.targetPrice is number && data.targetPrice > 0 && data.targetPrice <= 10000000
+        && data.status is string && data.status.size() <= 16 && data.status in ['ACTIVE', 'TRIGGERED', 'CANCELLED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private User Account Collection (PII Isolated)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().cashBalance == 500000
+        && incoming().realizedPnl == 0
+        && incoming().totalTrades == 0
+        && incoming().winningTrades == 0
+        && incoming().resetCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().initialCapital == existing().initialCapital
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Execute trade ledger update
+          incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'realizedPnl', 'totalTrades', 'winningTrades', 'updatedAt'])
+          // Action 2: Reset virtual account back to ₹5,00,000
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'realizedPnl', 'totalTrades', 'winningTrades', 'resetCount', 'updatedAt'])
+            && incoming().cashBalance == 500000
+            && incoming().realizedPnl == 0
+            && incoming().totalTrades == 0
+            && incoming().winningTrades == 0
+            && incoming().resetCount == existing().resetCount + 1
+          )
+          // Action 3: Toggle brokerage simulation preference or update display profile
+          || incoming().diff(existing()).affectedKeys().hasOnly(['brokerageEnabled', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      // Subcollection: Active Stock Holdings
+      match /holdings/{holdingId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(holdingId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(holdingId)
+          && isValidHolding(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(holdingId)
+          && isValidHolding(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().symbol == existing().symbol
+          && incoming().exchange == existing().exchange
+          && incoming().productType == existing().productType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'avgPrice', 'investedValue', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(holdingId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // Subcollection: Simulated Orders (with Terminal State Locking)
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(orderId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(orderId)
+          && isValidOrder(incoming(), userId)
+          && incoming().status in ['PENDING', 'EXECUTED']
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(orderId)
+          && isValidOrder(incoming(), userId)
+          && existing().status == 'PENDING'
+          && incoming().userId == existing().userId
+          && incoming().symbol == existing().symbol
+          && incoming().side == existing().side
+          && incoming().orderType == existing().orderType
+          && incoming().productType == existing().productType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Execute pending limit/stop-loss order
+            (
+              incoming().status == 'EXECUTED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'price', 'charges', 'totalValue', 'realizedPnl', 'updatedAt'])
+            )
+            // Action 2: Cancel pending order
+            || (
+              incoming().status == 'CANCELLED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+            // Action 3: Modify pending order price/quantity/stop-loss
+            || (
+              incoming().status == 'PENDING'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'price', 'triggerPrice', 'stopLossPrice', 'totalValue', 'note', 'updatedAt'])
+            )
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(orderId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // Subcollection: Custom Watchlists
+      match /watchlists/{watchlistId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(watchlistId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(watchlistId)
+          && isValidWatchlist(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(watchlistId)
+          && isValidWatchlist(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['symbols', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'symbols', 'sortOrder', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(watchlistId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // Subcollection: Live Price Alerts (with Terminal State Locking)
+      match /alerts/{alertId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(alertId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && isValidPriceAlert(incoming(), userId)
+          && incoming().status == 'ACTIVE'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && isValidPriceAlert(incoming(), userId)
+          && existing().status == 'ACTIVE'
+          && incoming().userId == existing().userId
+          && incoming().symbol == existing().symbol
+          && incoming().condition == existing().condition
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status in ['TRIGGERED', 'CANCELLED']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+      }
+    }
+
+    // Public PII-Free Leaderboard Split Collection
+    match /leaderboard/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || resource.data.isPublic == true);
+      allow list: if isSignedIn() && resource.data.isPublic == true;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().updatedAt == request.time
+        && parentUserExists(userId);
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'netWorth', 'returnPercent', 'totalTrades', 'winRate', 'isPublic', 'updatedAt'])
+        && parentUserExists(userId);
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+  }
+}
