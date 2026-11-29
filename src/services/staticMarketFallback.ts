@@ -14,6 +14,7 @@ import type {
   StockFundamentals,
   TechnicalSummary,
 } from '../types/market';
+import { searchLocalIndianStocks } from '../data/indianStocksDirectory';
 
 interface CacheEntry<T> {
   data: T;
@@ -330,20 +331,32 @@ export async function staticFetchLiveQuotes(symbols: string[]): Promise<LiveQuot
   const unique = Array.from(new Set(symbols)).slice(0, 40);
   if (unique.length === 0) return [];
 
-  const key = `static:quotes:${unique.join(',')}`;
-  return dedupe(key, async () => {
-    const results: LiveQuote[] = [];
-    for (let i = 0; i < unique.length; i += 20) {
-      const chunk = unique.slice(i, i + 20);
-      try {
-        const batch = await fetchYahooSparkBatch(chunk);
-        results.push(...batch);
-      } catch {
-        // Keep partial results if a chunk fails
-      }
+  const cachedMap = new Map<string, LiveQuote>();
+  const missing: string[] = [];
+  for (const sym of unique) {
+    const cached = getCached<LiveQuote>(`sq:${sym}`);
+    if (cached) cachedMap.set(sym, cached);
+    else missing.push(sym);
+  }
+
+  if (missing.length === 0) {
+    return unique.map((s) => cachedMap.get(s)).filter((q): q is LiveQuote => Boolean(q));
+  }
+
+  const key = `static:quotes:${missing.join(',')}`;
+  const fetched = await dedupe(key, async () => {
+    const chunks: string[][] = [];
+    for (let i = 0; i < missing.length; i += 20) {
+      chunks.push(missing.slice(i, i + 20));
     }
-    return results;
+    const settled = await Promise.all(
+      chunks.map((chunk) => fetchYahooSparkBatch(chunk).catch(() => []))
+    );
+    return settled.flat();
   });
+
+  for (const q of fetched) cachedMap.set(q.symbol, q);
+  return unique.map((s) => cachedMap.get(s)).filter((q): q is LiveQuote => Boolean(q));
 }
 
 function buildDepth(price: number, volume: number): MarketDepth {
@@ -460,6 +473,7 @@ export async function staticFetchStockChart(
       depth: buildDepth(quote.price, quote.volume),
       timestamp: Date.now(),
     };
+    setCached(`sq:${quote.symbol}`, quote, 8500);
     setCached(key, out, range === '1d' ? 12000 : 45000);
     return out;
   });
@@ -496,19 +510,11 @@ export async function staticFetchStockFundamentals(symbol: string): Promise<Stoc
 }
 
 export async function staticSearchIndianStocks(query: string): Promise<SearchResultItem[]> {
-  const q = query.trim().toUpperCase();
-  const localMatches: SearchResultItem[] = INDIAN_UNIVERSE.filter(
-    (s) =>
-      s.symbol.includes(q) ||
-      s.name.toUpperCase().includes(q) ||
-      s.sector.toUpperCase().includes(q)
-  ).map((s) => ({
-    symbol: s.symbol,
-    shortSymbol: s.symbol.replace(/\.(NS|BO)$/i, ''),
-    name: s.name,
-    exchange: 'NSE',
-    sector: s.sector,
-  }));
+  const normalized = query.trim().toUpperCase();
+  const localMatches = searchLocalIndianStocks(normalized, 12);
+  const cacheKey = `static:search:${normalized}`;
+  const cached = getCached<SearchResultItem[]>(cacheKey);
+  if (cached) return cached;
 
   try {
     const target = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(
@@ -526,7 +532,9 @@ export async function staticSearchIndianStocks(query: string): Promise<SearchRes
       }));
     const map = new Map<string, SearchResultItem>();
     for (const item of [...localMatches, ...remote]) map.set(item.symbol, item);
-    return Array.from(map.values()).slice(0, 15);
+    const merged = Array.from(map.values()).slice(0, 15);
+    setCached(cacheKey, merged, 5 * 60 * 1000);
+    return merged;
   } catch {
     return localMatches.slice(0, 15);
   }
@@ -552,13 +560,8 @@ export async function staticFetchMarketMovers(): Promise<{
   if (cached) return cached;
 
   return dedupe(cacheKey, async () => {
-    const first20 = INDIAN_UNIVERSE.slice(0, 20).map((s) => s.symbol);
-    const next10 = INDIAN_UNIVERSE.slice(20, 30).map((s) => s.symbol);
-    const [b1, b2] = await Promise.all([
-      fetchYahooSparkBatch(first20).catch(() => []),
-      fetchYahooSparkBatch(next10).catch(() => []),
-    ]);
-    const allQuotes = [...b1, ...b2];
+    const allSymbols = INDIAN_UNIVERSE.map((s) => s.symbol);
+    const allQuotes = await staticFetchLiveQuotes(allSymbols);
     const gainers = [...allQuotes].sort((a, b) => b.changePercent - a.changePercent).slice(0, 8);
     const losers = [...allQuotes].sort((a, b) => a.changePercent - b.changePercent).slice(0, 8);
     const mostActive = [...allQuotes]

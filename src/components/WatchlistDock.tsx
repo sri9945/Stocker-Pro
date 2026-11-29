@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Plus, Search, Trash2, X } from 'lucide-react';
 import type { LiveQuote, OrderSide, SearchResultItem, WatchlistDoc } from '../types/market';
 import { searchIndianStocks } from '../services/marketApi';
+import { searchLocalIndianStocks } from '../data/indianStocksDirectory';
 import { formatINR } from '../lib/formatters';
 
 interface WatchlistDockProps {
@@ -76,20 +77,30 @@ export function WatchlistDock({
       setSearching(false);
       return;
     }
-    let cancelled = false;
+
+    // 0ms instant local directory results — zero spinner wait for 165+ major NSE/BSE stocks
+    const instant = searchLocalIndianStocks(trimmed, 12);
+    setSearchResults(instant);
     setSearching(true);
+
+    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const res = await searchIndianStocks(trimmed);
-        if (!cancelled) setSearchResults(res);
+        const res = await searchIndianStocks(trimmed, controller.signal);
+        if (!cancelled && res.length > 0) {
+          setSearchResults(res);
+        }
       } catch {
-        if (!cancelled) setSearchResults([]);
+        // Keep instant local matches on abort or transient network error
       } finally {
         if (!cancelled) setSearching(false);
       }
-    }, 260);
+    }, 120);
+
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [searchTerm]);
@@ -113,6 +124,17 @@ export function WatchlistDock({
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && searchResults.length > 0) {
+                e.preventDefault();
+                onSelectStock(searchResults[0].symbol);
+                setSearchTerm('');
+                setSearchResults([]);
+              } else if (e.key === 'Escape') {
+                setSearchTerm('');
+                setSearchResults([]);
+              }
+            }}
             placeholder="Search NSE / BSE (press /)"
             aria-label="Search NSE and BSE stocks"
             className="w-full pl-8 pr-7 py-2 rounded-md bg-[#0B0A12] border border-[#262138] text-xs text-[#F3F2F8] placeholder:text-[#6B6582] focus:outline-none focus:border-[#8B6CF6]"
@@ -135,14 +157,15 @@ export function WatchlistDock({
         {/* Frosted Glass Floating Search Popover */}
         {searchTerm.trim().length > 0 && (
           <div className="absolute left-3 right-3 top-[52px] z-30 glass-popover rounded-md max-h-72 overflow-y-auto divide-y divide-[#231F35]">
-            {searching ? (
-              <div className="p-3 text-xs text-[#9B95B2]">Searching NSE & BSE...</div>
+            {searchResults.length === 0 && searching ? (
+              <div className="p-3 text-xs text-[#9B95B2]">Searching all NSE & BSE listings...</div>
             ) : searchResults.length === 0 ? (
               <div className="p-3 text-xs text-[#9B95B2]">
-                No matches for "{searchTerm}". Try RELIANCE, TCS, HAL, HDFCBANK.
+                No matches for "{searchTerm}". Try RELIANCE, TCS, HAL, IRCTC, HDFCBANK.
               </div>
             ) : (
-              searchResults.map((item) => {
+              <>
+                {searchResults.map((item) => {
                 const alreadyAdded = symbols.includes(item.symbol);
                 return (
                   <div
@@ -182,7 +205,13 @@ export function WatchlistDock({
                     </button>
                   </div>
                 );
-              })
+                })}
+                {searching && (
+                  <div className="px-3 py-1.5 text-[10px] text-[#766F8E]">
+                    Checking additional NSE/BSE listings...
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

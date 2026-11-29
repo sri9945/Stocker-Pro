@@ -10,7 +10,15 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './lib/firebase';
+import {
+  auth,
+  checkGoogleDomainAuthorized,
+  db,
+  FIREBASE_PROJECT_ID,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
 import {
   fetchLiveQuotes,
   fetchMarketIndices,
@@ -19,7 +27,9 @@ import {
   fetchMarketSentiment,
   fetchStockChart,
   fetchStockFundamentals,
+  getCachedStockChart,
   isStaticHostMode,
+  loadCachedMarketSnapshot,
 } from './services/marketApi';
 import {
   cancelPendingOrder,
@@ -113,6 +123,8 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [signInModalOpen, setSignInModalOpen] = useState(false);
+  const [googleDomainAuthorized, setGoogleDomainAuthorized] = useState<boolean | null>(null);
+  const [googleAuthNotice, setGoogleAuthNotice] = useState<string | null>(null);
   const [localTraderName, setLocalTraderName] = useState('StockerPro Trader');
   const [localState, setLocalState] = useState<LocalTraderState | null>(() =>
     loadLocalTraderState()
@@ -160,10 +172,15 @@ export default function App() {
     }
   }, []);
 
+  // Hydrate instant stale-while-revalidate snapshot so prices paint in <10ms on load while fresh live data streams in
+  const initialSnapshot = useMemo(() => loadCachedMarketSnapshot(), []);
+
   // Live Indian Market state
-  const [indices, setIndices] = useState<LiveQuote[]>([]);
+  const [indices, setIndices] = useState<LiveQuote[]>(() => initialSnapshot?.indices ?? []);
   const [marketStatus, setMarketStatus] = useState<MarketStatus | null>(null);
-  const [quotesMap, setQuotesMap] = useState<Record<string, LiveQuote>>({});
+  const [quotesMap, setQuotesMap] = useState<Record<string, LiveQuote>>(
+    () => initialSnapshot?.quotesMap ?? {}
+  );
   const [selectedSymbol, setSelectedSymbol] = useState<string>('RELIANCE.NS');
   const [orderSideIntent, setOrderSideIntent] = useState<OrderSide>('BUY');
   const [orderTypeIntent, setOrderTypeIntent] = useState<OrderType | undefined>(undefined);
@@ -185,8 +202,10 @@ export default function App() {
     sectors: SectorPerformance[];
   }>({ gainers: [], losers: [], mostActive: [], allQuotes: [], sectors: [] });
   const [moversLoading, setMoversLoading] = useState(false);
-  const [sentiment, setSentiment] = useState<MarketSentimentResponse | null>(null);
-  const [sentimentLoading, setSentimentLoading] = useState(true);
+  const [sentiment, setSentiment] = useState<MarketSentimentResponse | null>(
+    () => initialSnapshot?.sentiment ?? null
+  );
+  const [sentimentLoading, setSentimentLoading] = useState(() => !initialSnapshot?.sentiment);
   const [requestedDetailTab, setRequestedDetailTab] = useState<DetailTabId | null>(null);
   const [marketNews, setMarketNews] = useState<NewsArticle[]>([]);
   const [stockNews, setStockNews] = useState<NewsArticle[]>([]);
@@ -416,12 +435,18 @@ export default function App() {
     };
   }, [trackedKey]);
 
-  // 5. Real-Time OHLCV Chart & Technicals Polling for Selected Stock
+  // 5. Real-Time OHLCV Chart & Technicals Polling for Selected Stock (0ms instant switch from memory cache)
   useEffect(() => {
     let active = true;
     let busy = false;
-    let firstLoad = true;
-    setChartLoading(true);
+    const cachedChart = getCachedStockChart(selectedSymbol, chartRange.range);
+    let firstLoad = !cachedChart;
+    if (cachedChart) {
+      setChartData(cachedChart);
+      setChartLoading(false);
+    } else {
+      setChartLoading(true);
+    }
 
     const loadChart = async () => {
       if (busy) return;
@@ -493,7 +518,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshMoversAndNews();
+    // Stagger background movers/news slightly so above-the-fold indices, watchlist & chart load first
+    const delay = isStaticHostMode() ? 550 : 120;
+    const timer = setTimeout(() => {
+      void refreshMoversAndNews();
+    }, delay);
+    return () => clearTimeout(timer);
   }, [refreshMoversAndNews]);
 
   // 6b. Live India Fear & Greed Index Polling (every 60s)
@@ -510,11 +540,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshSentiment();
+    const delay = isStaticHostMode() ? 850 : 200;
+    const initialTimer = setTimeout(() => {
+      void refreshSentiment();
+    }, delay);
     const timer = setInterval(() => {
       void refreshSentiment();
     }, 60000);
-    return () => clearInterval(timer);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(timer);
+    };
   }, [refreshSentiment]);
 
   const handleOpenMarketSentiment = useCallback(() => {
@@ -724,34 +760,42 @@ export default function App() {
   );
 
   const handleOpenSignIn = useCallback(() => {
+    setGoogleAuthNotice(null);
     setSignInModalOpen(true);
+    void checkGoogleDomainAuthorized().then((authorized) => {
+      if (authorized !== null) setGoogleDomainAuthorized(authorized);
+    });
   }, []);
 
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
+    setGoogleAuthNotice(null);
     try {
       await signInWithPopup(auth, googleProvider);
       setSignInModalOpen(false);
       pushToast('Signed in with Google. ₹5,00,000 cloud account active.', 'success');
     } catch (err: any) {
       const code = err?.code || '';
-      if (
-        code === 'auth/unauthorized-domain' ||
-        code === 'auth/popup-blocked' ||
-        code === 'auth/operation-not-allowed' ||
-        code === 'auth/internal-error'
-      ) {
-        // Never leave the trader locked out on GitHub Pages or external hosts
-        const existing = loadLocalTraderState();
-        const next = existing ?? createLocalTraderState(localTraderName);
-        applyLocalState(next);
-        setSignInModalOpen(false);
-        pushToast(
-          'Google OAuth is not authorized on this domain yet — activated Instant ₹5,00,000 Browser Account so you can trade immediately.',
-          'info'
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        setGoogleAuthNotice(
+          'Your browser blocked the Google sign-in popup. Allow popups for this site and try again, or start an Instant ₹5,00,000 Account above.'
         );
-      } else if (code !== 'auth/popup-closed-by-user') {
-        pushToast('Google Sign-In failed. Use Instant ₹5,00,000 Account below to start trading.', 'error');
+        setSignInModalOpen(true);
+        pushToast('Browser blocked the Google popup. Allow popups and retry.', 'error');
+      } else if (code === 'auth/unauthorized-domain') {
+        setGoogleDomainAuthorized(false);
+        setGoogleAuthNotice(
+          `Domain "${window.location.hostname}" is not listed under Firebase project "${FIREBASE_PROJECT_ID}" → Authentication → Settings → Authorized domains.`
+        );
+        setSignInModalOpen(true);
+      } else {
+        setGoogleAuthNotice(
+          `Google Sign-In could not complete (${code || 'network error'}). You can retry or trade right away with an Instant ₹5,00,000 Account.`
+        );
+        setSignInModalOpen(true);
       }
     } finally {
       setAuthLoading(false);
@@ -1516,6 +1560,29 @@ export default function App() {
             >
               {authLoading ? 'Connecting to Google...' : 'Continue with Google (Cloud Sync)'}
             </button>
+
+            {(googleAuthNotice || googleDomainAuthorized === false) && (
+              <div className="mt-3 rounded-md bg-[#161224] border border-[#3B2E5E] p-3 text-[11px] text-[#C8C3DA] space-y-1.5">
+                <p className="text-[#E9D5FF] font-medium">
+                  {googleAuthNotice ??
+                    `To enable Google Sign-In on ${window.location.hostname}, add it to Firebase project "${FIREBASE_PROJECT_ID}".`}
+                </p>
+                <p className="text-[#8B84A3]">
+                  Open{' '}
+                  <a
+                    href={`https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/authentication/settings`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[#00D09C] underline hover:text-[#34E8B6]"
+                  >
+                    Firebase Auth Settings ({FIREBASE_PROJECT_ID})
+                  </a>{' '}
+                  → Authorized domains → Add{' '}
+                  <span className="font-mono-num text-[#F3F2F8]">{window.location.hostname}</span>.
+                  Or use the Instant ₹5,00,000 Account above with zero setup.
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}

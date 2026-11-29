@@ -402,18 +402,116 @@ async function fetchSingleQuote(symbol: string, labelOverride?: string): Promise
   }
 }
 
+const INDEX_META_MAP = new Map<string, string>([
+  ['^NSEI', 'NIFTY 50'],
+  ['^BSESN', 'SENSEX'],
+  ['^NSEBANK', 'BANK NIFTY'],
+  ['^CNXIT', 'NIFTY IT'],
+  ['^INDIAVIX', 'INDIA VIX'],
+]);
+
+async function fetchYahooSparkServerBatch(symbols: string[]): Promise<LiveQuote[]> {
+  if (symbols.length === 0) return [];
+  const joined = symbols.map((s) => encodeURIComponent(s)).join(',');
+  const data = await fetchYahooJson(
+    `/v8/finance/spark?symbols=${joined}&range=1d&interval=5m`
+  );
+  const quotes: LiveQuote[] = [];
+  for (const sym of symbols) {
+    const entry = data?.[sym];
+    if (!entry) continue;
+    const closes: number[] = Array.isArray(entry.close)
+      ? entry.close.filter((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v))
+      : [];
+    const rawPrice =
+      typeof entry.fulldayPrice === 'number' && Number.isFinite(entry.fulldayPrice)
+        ? entry.fulldayPrice
+        : closes[closes.length - 1] ?? 0;
+    const price = Number(rawPrice.toFixed(2));
+    if (!price || !Number.isFinite(price)) continue;
+
+    const rawPrev =
+      typeof entry.chartPreviousClose === 'number' && Number.isFinite(entry.chartPreviousClose)
+        ? entry.chartPreviousClose
+        : typeof entry.previousClose === 'number' && Number.isFinite(entry.previousClose)
+        ? entry.previousClose
+        : price;
+    const previousClose = Number(rawPrev.toFixed(2));
+    const change =
+      typeof entry.fulldayChange === 'number' && Number.isFinite(entry.fulldayChange)
+        ? Number(entry.fulldayChange.toFixed(2))
+        : Number((price - previousClose).toFixed(2));
+    const changePercent =
+      typeof entry.fulldayChangePercent === 'number' && Number.isFinite(entry.fulldayChangePercent)
+        ? Number(entry.fulldayChangePercent.toFixed(2))
+        : previousClose > 0
+        ? Number(((change / previousClose) * 100).toFixed(2))
+        : 0;
+
+    const label = INDEX_META_MAP.get(sym);
+    const dayHigh = closes.length > 0 ? Number(Math.max(...closes, price).toFixed(2)) : price;
+    const dayLow = closes.length > 0 ? Number(Math.min(...closes, price).toFixed(2)) : price;
+    const open = closes.length > 0 ? Number(closes[0].toFixed(2)) : price;
+
+    const quote: LiveQuote = {
+      symbol: sym,
+      shortSymbol: label || toShortSymbol(sym),
+      name: label || toShortSymbol(sym),
+      exchange: parseExchange(sym),
+      sector: SECTOR_MAP[sym] || (sym.startsWith('^') ? 'Index' : 'Indian Equity'),
+      price,
+      previousClose,
+      change,
+      changePercent,
+      open,
+      dayHigh,
+      dayLow,
+      volume: 0,
+      fiftyTwoWeekHigh: dayHigh,
+      fiftyTwoWeekLow: dayLow,
+      marketTime: Number(entry.end ?? Math.floor(Date.now() / 1000)),
+      sparkline: closes.slice(-24).map((v) => Number(v.toFixed(2))),
+    };
+    setCached(`quote:${sym}`, quote, 1500);
+    quotes.push(quote);
+  }
+  return quotes;
+}
+
 async function fetchQuotesBatch(symbols: string[]): Promise<LiveQuote[]> {
   const unique = Array.from(new Set(symbols)).slice(0, 50);
-  const results: LiveQuote[] = [];
-  const chunkSize = 10;
-  for (let i = 0; i < unique.length; i += chunkSize) {
-    const chunk = unique.slice(i, i + chunkSize);
-    const settled = await Promise.all(chunk.map((sym) => fetchSingleQuote(sym)));
-    for (const q of settled) {
-      if (q) results.push(q);
+  const bySymbol = new Map<string, LiveQuote>();
+  const missing: string[] = [];
+
+  for (const sym of unique) {
+    const cached = getCached<LiveQuote>(`quote:${sym}`);
+    if (cached) bySymbol.set(sym, cached);
+    else missing.push(sym);
+  }
+
+  if (missing.length > 0) {
+    const chunks: string[][] = [];
+    for (let i = 0; i < missing.length; i += 20) {
+      chunks.push(missing.slice(i, i + 20));
+    }
+    const batchResults = await Promise.all(
+      chunks.map((chunk) => fetchYahooSparkServerBatch(chunk).catch(() => []))
+    );
+    for (const list of batchResults) {
+      for (const q of list) bySymbol.set(q.symbol, q);
+    }
+
+    // Fallback to individual chart lookup only for any symbol omitted by spark
+    const stillMissing = missing.filter((sym) => !bySymbol.has(sym)).slice(0, 10);
+    if (stillMissing.length > 0) {
+      const fallback = await Promise.all(stillMissing.map((sym) => fetchSingleQuote(sym)));
+      for (const q of fallback) {
+        if (q) bySymbol.set(q.symbol, q);
+      }
     }
   }
-  return results;
+
+  return unique.map((sym) => bySymbol.get(sym)).filter((q): q is LiveQuote => Boolean(q));
 }
 
 function computeRSI(closes: number[], period = 14): number | null {
@@ -497,11 +595,10 @@ app.get('/api/market/indices', async (_req, res) => {
       return;
     }
 
-    const settled = await Promise.all(
-      INDEX_SYMBOLS.map((idx) => fetchSingleQuote(idx.symbol, idx.label))
-    );
-    const indices = settled.filter((q): q is LiveQuote => q !== null);
-    setCached(cacheKey, indices, 2000);
+    const indices = await fetchYahooSparkServerBatch(INDEX_SYMBOLS.map((idx) => idx.symbol));
+    if (indices.length > 0) {
+      setCached(cacheKey, indices, 2000);
+    }
     res.json({ indices, marketStatus, timestamp: Date.now() });
   } catch {
     res.status(502).json({ error: 'Unable to fetch live Indian indices right now.' });
