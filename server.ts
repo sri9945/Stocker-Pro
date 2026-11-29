@@ -395,7 +395,7 @@ async function fetchSingleQuote(symbol: string, labelOverride?: string): Promise
       sparkline,
     };
 
-    setCached(cacheKey, quote, 5000);
+    setCached(cacheKey, quote, 1500);
     return quote;
   } catch {
     return null;
@@ -501,7 +501,7 @@ app.get('/api/market/indices', async (_req, res) => {
       INDEX_SYMBOLS.map((idx) => fetchSingleQuote(idx.symbol, idx.label))
     );
     const indices = settled.filter((q): q is LiveQuote => q !== null);
-    setCached(cacheKey, indices, 5000);
+    setCached(cacheKey, indices, 2000);
     res.json({ indices, marketStatus, timestamp: Date.now() });
   } catch {
     res.status(502).json({ error: 'Unable to fetch live Indian indices right now.' });
@@ -685,7 +685,7 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
       timestamp: Date.now(),
     };
 
-    setCached(cacheKey, payload, range === '1d' ? 5000 : 15000);
+    setCached(cacheKey, payload, range === '1d' ? 3000 : 15000);
     res.json(payload);
   } catch {
     res.status(502).json({ error: 'Unable to fetch chart data for symbol.' });

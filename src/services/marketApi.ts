@@ -28,6 +28,10 @@ let staticHostDetected =
   typeof window !== 'undefined' &&
   /\.github\.io$/i.test(window.location.hostname);
 
+export function isStaticHostMode(): boolean {
+  return staticHostDetected;
+}
+
 class StaticHostUnavailableError extends Error {
   constructor() {
     super('Backend API unavailable on static host');

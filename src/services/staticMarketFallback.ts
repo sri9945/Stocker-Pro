@@ -21,6 +21,7 @@ interface CacheEntry<T> {
 }
 
 const memCache = new Map<string, CacheEntry<unknown>>();
+const inFlight = new Map<string, Promise<unknown>>();
 
 function getCached<T>(key: string): T | null {
   const entry = memCache.get(key);
@@ -33,11 +34,21 @@ function getCached<T>(key: string): T | null {
 }
 
 function setCached<T>(key: string, data: T, ttlMs: number): void {
-  if (memCache.size > 200) {
+  if (memCache.size > 250) {
     const first = memCache.keys().next().value;
     if (first) memCache.delete(first);
   }
   memCache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
+async function dedupe<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  const existing = inFlight.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const promise = loader().finally(() => {
+    inFlight.delete(key);
+  });
+  inFlight.set(key, promise);
+  return promise;
 }
 
 const INDIAN_UNIVERSE: Array<{ symbol: string; name: string; sector: string }> = [
@@ -83,28 +94,157 @@ const INDEX_SYMBOLS: Array<{ symbol: string; shortSymbol: string; name: string }
   { symbol: '^INDIAVIX', shortSymbol: 'INDIA VIX', name: 'INDIA VIX' },
 ];
 
-async function fetchProxiedText(targetUrl: string): Promise<string> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+const INDEX_META = new Map(INDEX_SYMBOLS.map((i) => [i.symbol, i]));
+
+function extractJsonFromRelay(rawText: string): any {
+  const marker = 'Markdown Content:';
+  const markerIdx = rawText.indexOf(marker);
+  const candidate = markerIdx >= 0 ? rawText.slice(markerIdx + marker.length).trim() : rawText.trim();
+  const objStart = candidate.indexOf('{');
+  const arrStart = candidate.indexOf('[');
+  const start =
+    objStart >= 0 && arrStart >= 0
+      ? Math.min(objStart, arrStart)
+      : Math.max(objStart, arrStart);
+  if (start < 0) {
+    throw new Error('No JSON payload found in relay response');
+  }
+  return JSON.parse(candidate.slice(start));
+}
+
+let jinaCooldownUntil = 0;
+
+async function fetchRelayedJson(targetUrl: string): Promise<any> {
+  // Primary relay: r.jina.ai echoes exact Origin in Access-Control-Allow-Origin and resolves in ~450ms
+  const attemptJina = async (): Promise<any> => {
+    if (Date.now() < jinaCooldownUntil) {
+      throw new Error('Primary relay cooling down');
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8500);
+    try {
+      const res = await fetch(`https://r.jina.ai/${targetUrl}`, {
+        headers: { Accept: 'text/plain' },
+        signal: controller.signal,
+      });
+      if (res.status === 429) {
+        jinaCooldownUntil = Date.now() + 25000;
+        throw new Error('Relay HTTP 429');
+      }
+      if (!res.ok) throw new Error(`Relay HTTP ${res.status}`);
+      const text = await res.text();
+      return extractJsonFromRelay(text);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Secondary backup relay: allOrigins JSON wrapper
+  const attemptAllOrigins = async (): Promise<any> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      const res = await fetch(
+        `https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`,
+        {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        }
+      );
+      if (!res.ok) throw new Error(`Backup relay HTTP ${res.status}`);
+      const wrapper = (await res.json()) as { contents?: string };
+      if (!wrapper?.contents) throw new Error('Empty backup relay response');
+      return JSON.parse(wrapper.contents);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   try {
-    const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`;
-    const res = await fetch(proxyUrl, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`Static proxy HTTP ${res.status}`);
-    const payload = (await res.json()) as { contents?: string };
-    if (!payload?.contents) throw new Error('Empty proxy response');
-    return payload.contents;
-  } finally {
-    clearTimeout(timeout);
+    return await attemptJina();
+  } catch {
+    return await attemptAllOrigins();
   }
 }
 
 async function fetchYahooChart(symbol: string, range: string, interval: string): Promise<any> {
-  const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}&includePrePost=false`;
-  const text = await fetchProxiedText(target);
-  return JSON.parse(text);
+  const cb = Math.floor(Date.now() / 12000);
+  const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+    symbol
+  )}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}&includePrePost=false&_cb=${cb}`;
+  return fetchRelayedJson(target);
+}
+
+async function fetchYahooSparkBatch(symbols: string[]): Promise<LiveQuote[]> {
+  if (symbols.length === 0) return [];
+  const cb = Math.floor(Date.now() / 9000);
+  const joined = symbols.map((s) => encodeURIComponent(s)).join(',');
+  const target = `https://query1.finance.yahoo.com/v8/finance/spark?symbols=${joined}&range=1d&interval=5m&_cb=${cb}`;
+  const data = await fetchRelayedJson(target);
+
+  const quotes: LiveQuote[] = [];
+  for (const sym of symbols) {
+    const entry = data?.[sym];
+    if (!entry) continue;
+    const closes: number[] = Array.isArray(entry.close)
+      ? entry.close.filter((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v))
+      : [];
+
+    const rawPrice =
+      typeof entry.fulldayPrice === 'number' && Number.isFinite(entry.fulldayPrice)
+        ? entry.fulldayPrice
+        : closes[closes.length - 1] ?? 0;
+    const price = Number(rawPrice.toFixed(2));
+    if (price <= 0) continue;
+
+    const rawPrev =
+      typeof entry.chartPreviousClose === 'number' && Number.isFinite(entry.chartPreviousClose)
+        ? entry.chartPreviousClose
+        : typeof entry.previousClose === 'number' && Number.isFinite(entry.previousClose)
+        ? entry.previousClose
+        : price;
+    const previousClose = Number(rawPrev.toFixed(2));
+    const change =
+      typeof entry.fulldayChange === 'number' && Number.isFinite(entry.fulldayChange)
+        ? Number(entry.fulldayChange.toFixed(2))
+        : Number((price - previousClose).toFixed(2));
+    const changePercent =
+      typeof entry.fulldayChangePercent === 'number' && Number.isFinite(entry.fulldayChangePercent)
+        ? Number(entry.fulldayChangePercent.toFixed(2))
+        : previousClose > 0
+        ? Number(((change / previousClose) * 100).toFixed(2))
+        : 0;
+
+    const isIndex = sym.startsWith('^');
+    const idxInfo = INDEX_META.get(sym);
+    const metaInfo = STOCK_META.get(sym);
+    const dayHigh = closes.length > 0 ? Number(Math.max(...closes, price).toFixed(2)) : price;
+    const dayLow = closes.length > 0 ? Number(Math.min(...closes, price).toFixed(2)) : price;
+    const open = closes.length > 0 ? Number(closes[0].toFixed(2)) : price;
+
+    const q: LiveQuote = {
+      symbol: sym,
+      shortSymbol: idxInfo?.shortSymbol ?? sym.replace(/\.(NS|BO)$/i, ''),
+      name: idxInfo?.name ?? metaInfo?.name ?? sym.replace(/\.(NS|BO)$/i, ''),
+      exchange: isIndex ? 'INDEX' : sym.endsWith('.BO') ? 'BSE' : 'NSE',
+      sector: isIndex ? 'Index' : metaInfo?.sector ?? 'Equity',
+      price,
+      previousClose,
+      change,
+      changePercent,
+      open,
+      dayHigh,
+      dayLow,
+      volume: 0,
+      fiftyTwoWeekHigh: dayHigh,
+      fiftyTwoWeekLow: dayLow,
+      marketTime: Number(entry.end ?? Math.floor(Date.now() / 1000)),
+      sparkline: closes.slice(-20).map((v) => Number(v.toFixed(2))),
+    };
+    setCached(`sq:${sym}`, q, 8500);
+    quotes.push(q);
+  }
+  return quotes;
 }
 
 export function getIndianMarketStatus(): MarketStatus {
@@ -128,12 +268,14 @@ export function getIndianMarketStatus(): MarketStatus {
   return { isOpen: false, session: 'CLOSED', istTime };
 }
 
-function parseQuoteFromChart(symbol: string, raw: any, overrideName?: string, overrideShort?: string): LiveQuote {
+function parseQuoteFromChart(symbol: string, raw: any): LiveQuote {
   const result = raw?.chart?.result?.[0];
   if (!result?.meta) throw new Error(`No live data for ${symbol}`);
   const meta = result.meta;
   const quoteObj = result.indicators?.quote?.[0] ?? {};
-  const closes: number[] = (quoteObj.close ?? []).filter((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v));
+  const closes: number[] = (quoteObj.close ?? []).filter(
+    (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
 
   const price = Number((meta.regularMarketPrice ?? closes[closes.length - 1] ?? 0).toFixed(2));
   const previousClose = Number((meta.chartPreviousClose ?? meta.previousClose ?? price).toFixed(2));
@@ -141,18 +283,14 @@ function parseQuoteFromChart(symbol: string, raw: any, overrideName?: string, ov
   const changePercent = previousClose > 0 ? Number(((change / previousClose) * 100).toFixed(2)) : 0;
 
   const isIndex = symbol.startsWith('^');
-  const exchange: LiveQuote['exchange'] = isIndex
-    ? 'INDEX'
-    : symbol.endsWith('.BO')
-    ? 'BSE'
-    : 'NSE';
+  const idxInfo = INDEX_META.get(symbol);
   const metaEntry = STOCK_META.get(symbol);
 
   return {
     symbol,
-    shortSymbol: overrideShort ?? symbol.replace(/\.(NS|BO)$/i, ''),
-    name: overrideName ?? metaEntry?.name ?? meta.longName ?? meta.shortName ?? symbol,
-    exchange,
+    shortSymbol: idxInfo?.shortSymbol ?? symbol.replace(/\.(NS|BO)$/i, ''),
+    name: idxInfo?.name ?? metaEntry?.name ?? meta.longName ?? meta.shortName ?? symbol,
+    exchange: isIndex ? 'INDEX' : symbol.endsWith('.BO') ? 'BSE' : 'NSE',
     sector: isIndex ? 'Index' : metaEntry?.sector ?? 'Equity',
     price,
     previousClose,
@@ -169,52 +307,43 @@ function parseQuoteFromChart(symbol: string, raw: any, overrideName?: string, ov
   };
 }
 
-async function fetchQuotesPool(symbols: string[], concurrency = 4): Promise<LiveQuote[]> {
-  const out: LiveQuote[] = [];
-  for (let i = 0; i < symbols.length; i += concurrency) {
-    const batch = symbols.slice(i, i + concurrency);
-    const settled = await Promise.allSettled(
-      batch.map(async (sym) => {
-        const key = `sq:${sym}`;
-        const cached = getCached<LiveQuote>(key);
-        if (cached) return cached;
-        const raw = await fetchYahooChart(sym, '1d', '15m');
-        const idxInfo = INDEX_SYMBOLS.find((x) => x.symbol === sym);
-        const q = parseQuoteFromChart(sym, raw, idxInfo?.name, idxInfo?.shortSymbol);
-        setCached(key, q, 20000);
-        return q;
-      })
-    );
-    for (const item of settled) {
-      if (item.status === 'fulfilled' && item.value.price > 0) {
-        out.push(item.value);
-      }
-    }
-  }
-  return out;
-}
-
 export async function staticFetchMarketIndices(): Promise<{
   indices: LiveQuote[];
   marketStatus: MarketStatus;
   timestamp: number;
 }> {
   const cacheKey = 'static:indices';
-  const cached = getCached<{ indices: LiveQuote[]; marketStatus: MarketStatus; timestamp: number }>(cacheKey);
+  const cached = getCached<{ indices: LiveQuote[]; marketStatus: MarketStatus; timestamp: number }>(
+    cacheKey
+  );
   if (cached) return { ...cached, marketStatus: getIndianMarketStatus() };
 
-  const indices = await fetchQuotesPool(
-    INDEX_SYMBOLS.map((i) => i.symbol),
-    5
-  );
-  const res = { indices, marketStatus: getIndianMarketStatus(), timestamp: Date.now() };
-  setCached(cacheKey, res, 25000);
-  return res;
+  return dedupe(cacheKey, async () => {
+    const indices = await fetchYahooSparkBatch(INDEX_SYMBOLS.map((i) => i.symbol));
+    const res = { indices, marketStatus: getIndianMarketStatus(), timestamp: Date.now() };
+    if (indices.length > 0) setCached(cacheKey, res, 12000);
+    return res;
+  });
 }
 
 export async function staticFetchLiveQuotes(symbols: string[]): Promise<LiveQuote[]> {
-  const unique = Array.from(new Set(symbols)).slice(0, 25);
-  return fetchQuotesPool(unique, 4);
+  const unique = Array.from(new Set(symbols)).slice(0, 40);
+  if (unique.length === 0) return [];
+
+  const key = `static:quotes:${unique.join(',')}`;
+  return dedupe(key, async () => {
+    const results: LiveQuote[] = [];
+    for (let i = 0; i < unique.length; i += 20) {
+      const chunk = unique.slice(i, i + 20);
+      try {
+        const batch = await fetchYahooSparkBatch(chunk);
+        results.push(...batch);
+      } catch {
+        // Keep partial results if a chunk fails
+      }
+    }
+    return results;
+  });
 }
 
 function buildDepth(price: number, volume: number): MarketDepth {
@@ -294,44 +423,46 @@ export async function staticFetchStockChart(
   const cached = getCached<StockChartResponse>(key);
   if (cached) return cached;
 
-  const raw = await fetchYahooChart(symbol, range, interval);
-  const result = raw?.chart?.result?.[0];
-  const quote = parseQuoteFromChart(symbol, raw);
-  const timestamps: number[] = result?.timestamp ?? [];
-  const q = result?.indicators?.quote?.[0] ?? {};
+  return dedupe(key, async () => {
+    const raw = await fetchYahooChart(symbol, range, interval);
+    const result = raw?.chart?.result?.[0];
+    const quote = parseQuoteFromChart(symbol, raw);
+    const timestamps: number[] = result?.timestamp ?? [];
+    const q = result?.indicators?.quote?.[0] ?? {};
 
-  const candles: CandlePoint[] = [];
-  for (let i = 0; i < timestamps.length; i++) {
-    const o = q.open?.[i];
-    const h = q.high?.[i];
-    const l = q.low?.[i];
-    const c = q.close?.[i];
-    if (
-      typeof o === 'number' &&
-      typeof h === 'number' &&
-      typeof l === 'number' &&
-      typeof c === 'number'
-    ) {
-      candles.push({
-        time: timestamps[i],
-        open: Number(o.toFixed(2)),
-        high: Number(h.toFixed(2)),
-        low: Number(l.toFixed(2)),
-        close: Number(c.toFixed(2)),
-        volume: Number(q.volume?.[i] ?? 0),
-      });
+    const candles: CandlePoint[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      const o = q.open?.[i];
+      const h = q.high?.[i];
+      const l = q.low?.[i];
+      const c = q.close?.[i];
+      if (
+        typeof o === 'number' &&
+        typeof h === 'number' &&
+        typeof l === 'number' &&
+        typeof c === 'number'
+      ) {
+        candles.push({
+          time: timestamps[i],
+          open: Number(o.toFixed(2)),
+          high: Number(h.toFixed(2)),
+          low: Number(l.toFixed(2)),
+          close: Number(c.toFixed(2)),
+          volume: Number(q.volume?.[i] ?? 0),
+        });
+      }
     }
-  }
 
-  const out: StockChartResponse = {
-    quote,
-    candles,
-    technicals: computeTechnicals(candles),
-    depth: buildDepth(quote.price, quote.volume),
-    timestamp: Date.now(),
-  };
-  setCached(key, out, range === '1d' ? 15000 : 45000);
-  return out;
+    const out: StockChartResponse = {
+      quote,
+      candles,
+      technicals: computeTechnicals(candles),
+      depth: buildDepth(quote.price, quote.volume),
+      timestamp: Date.now(),
+    };
+    setCached(key, out, range === '1d' ? 12000 : 45000);
+    return out;
+  });
 }
 
 export async function staticFetchStockFundamentals(symbol: string): Promise<StockFundamentals> {
@@ -367,7 +498,10 @@ export async function staticFetchStockFundamentals(symbol: string): Promise<Stoc
 export async function staticSearchIndianStocks(query: string): Promise<SearchResultItem[]> {
   const q = query.trim().toUpperCase();
   const localMatches: SearchResultItem[] = INDIAN_UNIVERSE.filter(
-    (s) => s.symbol.includes(q) || s.name.toUpperCase().includes(q) || s.sector.toUpperCase().includes(q)
+    (s) =>
+      s.symbol.includes(q) ||
+      s.name.toUpperCase().includes(q) ||
+      s.sector.toUpperCase().includes(q)
   ).map((s) => ({
     symbol: s.symbol,
     shortSymbol: s.symbol.replace(/\.(NS|BO)$/i, ''),
@@ -377,8 +511,10 @@ export async function staticSearchIndianStocks(query: string): Promise<SearchRes
   }));
 
   try {
-    const target = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=10&newsCount=0`;
-    const parsed = JSON.parse(await fetchProxiedText(target));
+    const target = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(
+      query
+    )}&quotesCount=10&newsCount=0`;
+    const parsed = await fetchRelayedJson(target);
     const remote: SearchResultItem[] = (parsed?.quotes ?? [])
       .filter((item: any) => typeof item?.symbol === 'string' && /\.(NS|BO)$/i.test(item.symbol))
       .map((item: any) => ({
@@ -415,41 +551,48 @@ export async function staticFetchMarketMovers(): Promise<{
   }>(cacheKey);
   if (cached) return cached;
 
-  const allQuotes = await fetchQuotesPool(
-    INDIAN_UNIVERSE.slice(0, 20).map((s) => s.symbol),
-    4
-  );
-  const gainers = [...allQuotes].sort((a, b) => b.changePercent - a.changePercent).slice(0, 8);
-  const losers = [...allQuotes].sort((a, b) => a.changePercent - b.changePercent).slice(0, 8);
-  const mostActive = [...allQuotes].sort((a, b) => b.volume - a.volume).slice(0, 8);
+  return dedupe(cacheKey, async () => {
+    const first20 = INDIAN_UNIVERSE.slice(0, 20).map((s) => s.symbol);
+    const next10 = INDIAN_UNIVERSE.slice(20, 30).map((s) => s.symbol);
+    const [b1, b2] = await Promise.all([
+      fetchYahooSparkBatch(first20).catch(() => []),
+      fetchYahooSparkBatch(next10).catch(() => []),
+    ]);
+    const allQuotes = [...b1, ...b2];
+    const gainers = [...allQuotes].sort((a, b) => b.changePercent - a.changePercent).slice(0, 8);
+    const losers = [...allQuotes].sort((a, b) => a.changePercent - b.changePercent).slice(0, 8);
+    const mostActive = [...allQuotes]
+      .sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent))
+      .slice(0, 8);
 
-  const sectorMap = new Map<string, LiveQuote[]>();
-  for (const q of allQuotes) {
-    const arr = sectorMap.get(q.sector) ?? [];
-    arr.push(q);
-    sectorMap.set(q.sector, arr);
-  }
-  const sectors: SectorPerformance[] = Array.from(sectorMap.entries())
-    .map(([sector, list]) => {
-      const avgChangePercent = Number(
-        (list.reduce((a, b) => a + b.changePercent, 0) / list.length).toFixed(2)
-      );
-      const top = [...list].sort((a, b) => b.changePercent - a.changePercent)[0];
-      return {
-        sector,
-        avgChangePercent,
-        advancers: list.filter((x) => x.change >= 0).length,
-        decliners: list.filter((x) => x.change < 0).length,
-        stockCount: list.length,
-        topStockSymbol: top.shortSymbol,
-        topStockChange: top.changePercent,
-      };
-    })
-    .sort((a, b) => b.avgChangePercent - a.avgChangePercent);
+    const sectorMap = new Map<string, LiveQuote[]>();
+    for (const q of allQuotes) {
+      const arr = sectorMap.get(q.sector) ?? [];
+      arr.push(q);
+      sectorMap.set(q.sector, arr);
+    }
+    const sectors: SectorPerformance[] = Array.from(sectorMap.entries())
+      .map(([sector, list]) => {
+        const avgChangePercent = Number(
+          (list.reduce((a, b) => a + b.changePercent, 0) / list.length).toFixed(2)
+        );
+        const top = [...list].sort((a, b) => b.changePercent - a.changePercent)[0];
+        return {
+          sector,
+          avgChangePercent,
+          advancers: list.filter((x) => x.change >= 0).length,
+          decliners: list.filter((x) => x.change < 0).length,
+          stockCount: list.length,
+          topStockSymbol: top.shortSymbol,
+          topStockChange: top.changePercent,
+        };
+      })
+      .sort((a, b) => b.avgChangePercent - a.avgChangePercent);
 
-  const out = { gainers, losers, mostActive, allQuotes, sectors, timestamp: Date.now() };
-  setCached(cacheKey, out, 60000);
-  return out;
+    const out = { gainers, losers, mostActive, allQuotes, sectors, timestamp: Date.now() };
+    if (allQuotes.length > 0) setCached(cacheKey, out, 30000);
+    return out;
+  });
 }
 
 function classifyScore(score: number): SentimentClassification {
@@ -481,142 +624,158 @@ export async function staticFetchMarketSentiment(): Promise<MarketSentimentRespo
   const cached = getCached<MarketSentimentResponse>(cacheKey);
   if (cached) return cached;
 
-  const [moversRes, niftyRaw, vixRaw] = await Promise.all([
-    staticFetchMarketMovers(),
-    fetchYahooChart('^NSEI', '3mo', '1d'),
-    fetchYahooChart('^INDIAVIX', '3mo', '1d'),
-  ]);
+  return dedupe(cacheKey, async () => {
+    const [moversRes, niftyRaw, vixRaw] = await Promise.all([
+      staticFetchMarketMovers(),
+      fetchYahooChart('^NSEI', '3mo', '1d'),
+      fetchYahooChart('^INDIAVIX', '3mo', '1d'),
+    ]);
 
-  const quotes = moversRes.allQuotes;
-  const totalTracked = Math.max(1, quotes.length);
-  const advancers = quotes.filter((q) => q.change > 0).length;
-  const decliners = quotes.filter((q) => q.change < 0).length;
-  const unchanged = Math.max(0, quotes.length - advancers - decliners);
-  const avgMoverChange = Number(
-    (quotes.reduce((a, q) => a + q.changePercent, 0) / totalTracked).toFixed(2)
-  );
+    const quotes = moversRes.allQuotes;
+    const totalTracked = Math.max(1, quotes.length);
+    const advancers = quotes.filter((q) => q.change > 0).length;
+    const decliners = quotes.filter((q) => q.change < 0).length;
+    const unchanged = Math.max(0, quotes.length - advancers - decliners);
+    const avgMoverChange = Number(
+      (quotes.reduce((a, q) => a + q.changePercent, 0) / totalTracked).toFixed(2)
+    );
 
-  const breadthScore = clampScore((advancers / totalTracked) * 100 * 0.65 + (50 + avgMoverChange * 18) * 0.35);
+    const breadthScore = clampScore(
+      (advancers / totalTracked) * 100 * 0.65 + (50 + avgMoverChange * 18) * 0.35
+    );
 
-  const niftyCloses: number[] = (niftyRaw?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []).filter(
-    (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-  );
-  const niftyTimestamps: number[] = niftyRaw?.chart?.result?.[0]?.timestamp ?? [];
-  const vixCloses: number[] = (vixRaw?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []).filter(
-    (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-  );
+    const niftyCloses: number[] = (
+      niftyRaw?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []
+    ).filter((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v));
+    const niftyTimestamps: number[] = niftyRaw?.chart?.result?.[0]?.timestamp ?? [];
+    const vixCloses: number[] = (
+      vixRaw?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []
+    ).filter((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v));
 
-  const indiaVix = Number((vixRaw?.chart?.result?.[0]?.meta?.regularMarketPrice ?? vixCloses[vixCloses.length - 1] ?? 15).toFixed(2));
-  const vixPrev = Number((vixRaw?.chart?.result?.[0]?.meta?.chartPreviousClose ?? indiaVix).toFixed(2));
-  const vixChangePercent = vixPrev > 0 ? Number((((indiaVix - vixPrev) / vixPrev) * 100).toFixed(2)) : 0;
-  const vix3MoAvg = Number(
-    (vixCloses.reduce((a, b) => a + b, 0) / Math.max(1, vixCloses.length)).toFixed(2)
-  );
-  const vixAbsScore = clampScore(((28 - indiaVix) / 18) * 100);
-  const vixRelScore = clampScore(50 + ((vix3MoAvg - indiaVix) / Math.max(1, vix3MoAvg)) * 120);
-  const vixScore = clampScore(vixAbsScore * 0.55 + vixRelScore * 0.45);
+    const indiaVix = Number(
+      (
+        vixRaw?.chart?.result?.[0]?.meta?.regularMarketPrice ??
+        vixCloses[vixCloses.length - 1] ??
+        15
+      ).toFixed(2)
+    );
+    const vixPrev = Number(
+      (vixRaw?.chart?.result?.[0]?.meta?.chartPreviousClose ?? indiaVix).toFixed(2)
+    );
+    const vixChangePercent =
+      vixPrev > 0 ? Number((((indiaVix - vixPrev) / vixPrev) * 100).toFixed(2)) : 0;
+    const vix3MoAvg = Number(
+      (vixCloses.reduce((a, b) => a + b, 0) / Math.max(1, vixCloses.length)).toFixed(2)
+    );
+    const vixAbsScore = clampScore(((28 - indiaVix) / 18) * 100);
+    const vixRelScore = clampScore(50 + ((vix3MoAvg - indiaVix) / Math.max(1, vix3MoAvg)) * 120);
+    const vixScore = clampScore(vixAbsScore * 0.55 + vixRelScore * 0.45);
 
-  const niftyHv20 = computeHV(niftyCloses, 20);
-  const niftyHv60 = computeHV(niftyCloses, 60);
-  const hvScore = clampScore(
-    (50 + ((niftyHv60 - niftyHv20) / Math.max(1, niftyHv60)) * 90) * 0.6 +
-      ((28 - niftyHv20) / 18) * 100 * 0.4
-  );
+    const niftyHv20 = computeHV(niftyCloses, 20);
+    const niftyHv60 = computeHV(niftyCloses, 60);
+    const hvScore = clampScore(
+      (50 + ((niftyHv60 - niftyHv20) / Math.max(1, niftyHv60)) * 90) * 0.6 +
+        ((28 - niftyHv20) / 18) * 100 * 0.4
+    );
 
-  const latestNifty = niftyCloses[niftyCloses.length - 1] ?? 0;
-  const sma20 = niftyCloses.slice(-20).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(20, niftyCloses.length));
-  const niftyDistSma20Pct = sma20 > 0 ? Number((((latestNifty - sma20) / sma20) * 100).toFixed(2)) : 0;
-  const upperHalfCount = quotes.filter((q) => {
-    const span = q.fiftyTwoWeekHigh - q.fiftyTwoWeekLow;
-    return span > 0 ? (q.price - q.fiftyTwoWeekLow) / span >= 0.5 : true;
-  }).length;
-  const upperHalf52WPct = Number(((upperHalfCount / totalTracked) * 100).toFixed(1));
-  const momentumScore = clampScore((50 + niftyDistSma20Pct * 14) * 0.55 + upperHalf52WPct * 0.45);
+    const latestNifty = niftyCloses[niftyCloses.length - 1] ?? 0;
+    const sma20 =
+      niftyCloses.slice(-20).reduce((a, b) => a + b, 0) /
+      Math.max(1, Math.min(20, niftyCloses.length));
+    const niftyDistSma20Pct =
+      sma20 > 0 ? Number((((latestNifty - sma20) / sma20) * 100).toFixed(2)) : 0;
+    const positiveRatio = Number(((advancers / totalTracked) * 100).toFixed(1));
+    const momentumScore = clampScore((50 + niftyDistSma20Pct * 14) * 0.65 + positiveRatio * 0.35);
 
-  const score = clampScore(
-    breadthScore * 0.3 + vixScore * 0.25 + hvScore * 0.2 + momentumScore * 0.25
-  );
+    const score = clampScore(
+      breadthScore * 0.3 + vixScore * 0.25 + hvScore * 0.2 + momentumScore * 0.25
+    );
 
-  const history: SentimentHistoryPoint[] = [];
-  const days = Math.min(14, niftyCloses.length);
-  for (let i = niftyCloses.length - days; i < niftyCloses.length; i++) {
-    const sub = niftyCloses.slice(0, i + 1);
-    const localSma = sub.slice(-20).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(20, sub.length));
-    const dist = localSma > 0 ? ((sub[sub.length - 1] - localSma) / localSma) * 100 : 0;
-    const vixAt = vixCloses[Math.min(vixCloses.length - 1, Math.max(0, vixCloses.length - (niftyCloses.length - i)))] ?? indiaVix;
-    const dayScore =
-      i === niftyCloses.length - 1
-        ? score
-        : clampScore((50 + dist * 14) * 0.55 + ((28 - vixAt) / 18) * 100 * 0.45);
-    const ts = niftyTimestamps[i] ? niftyTimestamps[i] * 1000 : Date.now();
-    history.push({ date: new Date(ts).toISOString().slice(0, 10), score: dayScore });
-  }
+    const history: SentimentHistoryPoint[] = [];
+    const days = Math.min(14, niftyCloses.length);
+    for (let i = niftyCloses.length - days; i < niftyCloses.length; i++) {
+      const sub = niftyCloses.slice(0, i + 1);
+      const localSma =
+        sub.slice(-20).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(20, sub.length));
+      const dist = localSma > 0 ? ((sub[sub.length - 1] - localSma) / localSma) * 100 : 0;
+      const vixAt =
+        vixCloses[
+          Math.min(vixCloses.length - 1, Math.max(0, vixCloses.length - (niftyCloses.length - i)))
+        ] ?? indiaVix;
+      const dayScore =
+        i === niftyCloses.length - 1
+          ? score
+          : clampScore((50 + dist * 14) * 0.55 + ((28 - vixAt) / 18) * 100 * 0.45);
+      const ts = niftyTimestamps[i] ? niftyTimestamps[i] * 1000 : Date.now();
+      history.push({ date: new Date(ts).toISOString().slice(0, 10), score: dayScore });
+    }
 
-  const factors: SentimentFactor[] = [
-    {
-      id: 'breadth',
-      label: 'NSE Market Breadth & Movers',
-      weight: 30,
-      score: breadthScore,
-      signal: classifyScore(breadthScore),
-      valueText: `${advancers}↑ / ${decliners}↓ (${avgMoverChange >= 0 ? '+' : ''}${avgMoverChange.toFixed(2)}% avg)`,
-      detail: `Advance/decline balance across ${quotes.length} live Nifty stocks`,
-    },
-    {
-      id: 'vix',
-      label: 'India VIX Volatility',
-      weight: 25,
-      score: vixScore,
-      signal: classifyScore(vixScore),
-      valueText: `${indiaVix.toFixed(2)} (3M avg ${vix3MoAvg.toFixed(2)})`,
-      detail: 'Implied NSE options volatility vs 3-month baseline',
-    },
-    {
-      id: 'hv',
-      label: 'Nifty 50 Historical Volatility',
-      weight: 20,
-      score: hvScore,
-      signal: classifyScore(hvScore),
-      valueText: `${niftyHv20.toFixed(1)}% 20D vs ${niftyHv60.toFixed(1)}% 60D`,
-      detail: 'Annualized realized log-return volatility',
-    },
-    {
-      id: 'momentum',
-      label: 'Nifty Trend & 52W Strength',
-      weight: 25,
-      score: momentumScore,
-      signal: classifyScore(momentumScore),
-      valueText: `${niftyDistSma20Pct >= 0 ? '+' : ''}${niftyDistSma20Pct.toFixed(2)}% vs 20-SMA · ${upperHalf52WPct.toFixed(1)}% strong`,
-      detail: 'Nifty 50 vs 20-DMA and 52-week upper-half breadth',
-    },
-  ];
+    const factors: SentimentFactor[] = [
+      {
+        id: 'breadth',
+        label: 'NSE Market Breadth & Movers',
+        weight: 30,
+        score: breadthScore,
+        signal: classifyScore(breadthScore),
+        valueText: `${advancers}↑ / ${decliners}↓ (${avgMoverChange >= 0 ? '+' : ''}${avgMoverChange.toFixed(2)}% avg)`,
+        detail: `Advance/decline balance across ${quotes.length} live Nifty stocks`,
+      },
+      {
+        id: 'vix',
+        label: 'India VIX Volatility',
+        weight: 25,
+        score: vixScore,
+        signal: classifyScore(vixScore),
+        valueText: `${indiaVix.toFixed(2)} (3M avg ${vix3MoAvg.toFixed(2)})`,
+        detail: 'Implied NSE options volatility vs 3-month baseline',
+      },
+      {
+        id: 'hv',
+        label: 'Nifty 50 Historical Volatility',
+        weight: 20,
+        score: hvScore,
+        signal: classifyScore(hvScore),
+        valueText: `${niftyHv20.toFixed(1)}% 20D vs ${niftyHv60.toFixed(1)}% 60D`,
+        detail: 'Annualized realized log-return volatility',
+      },
+      {
+        id: 'momentum',
+        label: 'Nifty Trend & Momentum',
+        weight: 25,
+        score: momentumScore,
+        signal: classifyScore(momentumScore),
+        valueText: `${niftyDistSma20Pct >= 0 ? '+' : ''}${niftyDistSma20Pct.toFixed(2)}% vs 20-SMA · ${positiveRatio.toFixed(1)}% up`,
+        detail: 'Nifty 50 vs 20-DMA and session positive breadth',
+      },
+    ];
 
-  const out: MarketSentimentResponse = {
-    score,
-    classification: classifyScore(score),
-    previousDayScore: history.length >= 2 ? history[history.length - 2].score : score,
-    previousWeekScore: history.length >= 6 ? history[history.length - 6].score : score,
-    metrics: {
-      advancers,
-      decliners,
-      unchanged,
-      totalTracked: quotes.length,
-      avgMoverChange,
-      indiaVix,
-      vix3MoAvg,
-      vixChangePercent,
-      niftyHv20,
-      niftyHv60,
-      niftyDistSma20Pct,
-      upperHalf52WPct,
-    },
-    factors,
-    history,
-    timestamp: Date.now(),
-  };
+    const out: MarketSentimentResponse = {
+      score,
+      classification: classifyScore(score),
+      previousDayScore: history.length >= 2 ? history[history.length - 2].score : score,
+      previousWeekScore: history.length >= 6 ? history[history.length - 6].score : score,
+      metrics: {
+        advancers,
+        decliners,
+        unchanged,
+        totalTracked: quotes.length,
+        avgMoverChange,
+        indiaVix,
+        vix3MoAvg,
+        vixChangePercent,
+        niftyHv20,
+        niftyHv60,
+        niftyDistSma20Pct,
+        upperHalf52WPct: positiveRatio,
+      },
+      factors,
+      history,
+      timestamp: Date.now(),
+    };
 
-  setCached(cacheKey, out, 60000);
-  return out;
+    setCached(cacheKey, out, 45000);
+    return out;
+  });
 }
 
 export async function staticFetchMarketNews(query?: string): Promise<NewsArticle[]> {
@@ -624,27 +783,37 @@ export async function staticFetchMarketNews(query?: string): Promise<NewsArticle
   const cached = getCached<NewsArticle[]>(key);
   if (cached) return cached;
 
-  try {
-    const xml = await fetchProxiedText('https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms');
-    const doc = new DOMParser().parseFromString(xml, 'text/xml');
-    const items = Array.from(doc.querySelectorAll('item'));
-    let articles: NewsArticle[] = items.slice(0, 20).map((el) => ({
-      title: el.querySelector('title')?.textContent?.trim() || 'Indian Market Update',
-      link: el.querySelector('link')?.textContent?.trim() || 'https://economictimes.indiatimes.com/markets',
-      pubDate: el.querySelector('pubDate')?.textContent?.trim() || '',
-      summary: (el.querySelector('description')?.textContent || '').replace(/<[^>]+>/g, '').trim().slice(0, 220),
-      source: 'Economic Times Markets',
-    }));
-    if (query) {
-      const needle = query.toLowerCase();
-      const filtered = articles.filter(
-        (a) => a.title.toLowerCase().includes(needle) || a.summary.toLowerCase().includes(needle)
+  return dedupe(key, async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch(
+        'https://api.rss2json.com/v1/api.json?rss_url=https%3A%2F%2Feconomictimes.indiatimes.com%2Fmarkets%2Fstocks%2Frssfeeds%2F2146842.cms',
+        { headers: { Accept: 'application/json' }, signal: controller.signal }
       );
-      if (filtered.length > 0) articles = filtered;
+      clearTimeout(timer);
+      if (!res.ok) return [];
+      const payload = (await res.json()) as {
+        items?: Array<{ title?: string; link?: string; pubDate?: string; description?: string }>;
+      };
+      let articles: NewsArticle[] = (payload.items ?? []).slice(0, 20).map((item) => ({
+        title: (item.title || 'Indian Market Update').trim(),
+        link: item.link || 'https://economictimes.indiatimes.com/markets',
+        pubDate: item.pubDate || '',
+        summary: (item.description || '').replace(/<[^>]+>/g, '').trim().slice(0, 220),
+        source: 'Economic Times Markets',
+      }));
+      if (query) {
+        const needle = query.toLowerCase();
+        const filtered = articles.filter(
+          (a) => a.title.toLowerCase().includes(needle) || a.summary.toLowerCase().includes(needle)
+        );
+        if (filtered.length > 0) articles = filtered;
+      }
+      if (articles.length > 0) setCached(key, articles, 120000);
+      return articles;
+    } catch {
+      return [];
     }
-    setCached(key, articles, 120000);
-    return articles;
-  } catch {
-    return [];
-  }
+  });
 }

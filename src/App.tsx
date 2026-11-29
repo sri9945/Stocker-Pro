@@ -19,6 +19,7 @@ import {
   fetchMarketSentiment,
   fetchStockChart,
   fetchStockFundamentals,
+  isStaticHostMode,
 } from './services/marketApi';
 import {
   cancelPendingOrder,
@@ -37,6 +38,25 @@ import {
   triggerPriceAlert,
   updateWatchlistSymbols,
 } from './services/tradingService';
+import {
+  buildLocalLeaderboard,
+  clearLocalTraderState,
+  createLocalTraderState,
+  loadLocalTraderState,
+  localCancelPendingOrder,
+  localCreateAlert,
+  localCreateWatchlist,
+  localDeleteAlert,
+  localExecutePendingOrder,
+  localModifyPendingOrder,
+  localPlaceOrder,
+  localRemoveWatchlist,
+  localResetAccount,
+  localToggleBrokerage,
+  localTriggerAlert,
+  localUpdateWatchlistSymbols,
+  type LocalTraderState,
+} from './services/localTradingService';
 import { formatINR, INITIAL_VIRTUAL_CAPITAL } from './lib/formatters';
 import type {
   AlertCondition,
@@ -92,15 +112,53 @@ export default function App() {
   const [accountInitialized, setAccountInitialized] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [signInModalOpen, setSignInModalOpen] = useState(false);
+  const [localTraderName, setLocalTraderName] = useState('StockerPro Trader');
+  const [localState, setLocalState] = useState<LocalTraderState | null>(() =>
+    loadLocalTraderState()
+  );
+  const localStateRef = useRef<LocalTraderState | null>(localState);
+  localStateRef.current = localState;
 
-  // Firestore synced trader state
-  const [account, setAccount] = useState<UserAccountDoc | null>(null);
-  const [holdings, setHoldings] = useState<HoldingDoc[]>([]);
-  const [orders, setOrders] = useState<OrderDoc[]>([]);
-  const [alerts, setAlerts] = useState<PriceAlertDoc[]>([]);
-  const [watchlists, setWatchlists] = useState<WatchlistDoc[]>(GUEST_WATCHLISTS);
-  const [activeWatchlistId, setActiveWatchlistId] = useState<string>(GUEST_WATCHLISTS[0].id);
+  // Firestore or local browser synced trader state
+  const [account, setAccount] = useState<UserAccountDoc | null>(() => localState?.account ?? null);
+  const [holdings, setHoldings] = useState<HoldingDoc[]>(() => localState?.holdings ?? []);
+  const [orders, setOrders] = useState<OrderDoc[]>(() => localState?.orders ?? []);
+  const [alerts, setAlerts] = useState<PriceAlertDoc[]>(() => localState?.alerts ?? []);
+  const [watchlists, setWatchlists] = useState<WatchlistDoc[]>(
+    () => localState?.watchlists ?? GUEST_WATCHLISTS
+  );
+  const [activeWatchlistId, setActiveWatchlistId] = useState<string>(
+    () => localState?.watchlists?.[0]?.id ?? GUEST_WATCHLISTS[0].id
+  );
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntryDoc[]>([]);
+
+  const isLocalMode = !user && Boolean(localState);
+  const isSignedIn = Boolean(user || localState);
+  const activeUid = user?.uid ?? localState?.account.uid ?? null;
+
+  const applyLocalState = useCallback((next: LocalTraderState | null) => {
+    localStateRef.current = next;
+    setLocalState(next);
+    if (next) {
+      setAccount(next.account);
+      setHoldings(next.holdings);
+      setOrders(next.orders);
+      setAlerts(next.alerts);
+      setWatchlists(next.watchlists);
+      setActiveWatchlistId((prev) =>
+        next.watchlists.some((w) => w.id === prev) ? prev : next.watchlists[0]?.id ?? prev
+      );
+    } else {
+      setAccount(null);
+      setHoldings([]);
+      setOrders([]);
+      setAlerts([]);
+      setWatchlists(GUEST_WATCHLISTS);
+      setActiveWatchlistId(GUEST_WATCHLISTS[0].id);
+      setLeaderboard([]);
+    }
+  }, []);
 
   // Live Indian Market state
   const [indices, setIndices] = useState<LiveQuote[]>([]);
@@ -166,20 +224,15 @@ export default function App() {
         }
       } else {
         setAccountInitialized(false);
-        setAccount(null);
-        setHoldings([]);
-        setOrders([]);
-        setAlerts([]);
-        setWatchlists(GUEST_WATCHLISTS);
-        setActiveWatchlistId(GUEST_WATCHLISTS[0].id);
-        setLeaderboard([]);
+        const savedLocal = loadLocalTraderState();
+        applyLocalState(savedLocal);
       }
     });
     return () => {
       active = false;
       unsub();
     };
-  }, [pushToast]);
+  }, [pushToast, applyLocalState]);
 
   // 2. Real-Time Firestore Listeners (Strictly after authReady, user, and account initialization)
   useEffect(() => {
@@ -289,10 +342,13 @@ export default function App() {
     };
   }, [authReady, user, accountInitialized]);
 
-  // 3. Live Indian Indices Polling (every 8s)
+  // 3. Live Indian Indices Polling (3s on backend, 6s batched on static host — with in-flight guard)
   useEffect(() => {
     let active = true;
+    let busy = false;
     const loadIndices = async () => {
+      if (busy) return;
+      busy = true;
       try {
         const data = await fetchMarketIndices();
         if (!active) return;
@@ -300,17 +356,20 @@ export default function App() {
         setMarketStatus(data.marketStatus);
       } catch {
         // Keep last known live values on transient hiccup
+      } finally {
+        busy = false;
       }
     };
     void loadIndices();
-    const timer = setInterval(loadIndices, 8000);
+    const intervalMs = isStaticHostMode() ? 15000 : 3000;
+    const timer = setInterval(loadIndices, intervalMs);
     return () => {
       active = false;
       clearInterval(timer);
     };
   }, []);
 
-  // 4. Live Batch Quotes Polling for Watchlists + Holdings + Pending Orders + Active Alerts + Active Stock (every 5s)
+  // 4. Live Batch Quotes Polling (2s on backend, 5s batched on static host — with in-flight guard)
   const trackedSymbols = useMemo(() => {
     const activeWl = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0];
     const set = new Set<string>([selectedSymbol]);
@@ -326,9 +385,12 @@ export default function App() {
   useEffect(() => {
     if (!trackedKey) return;
     let active = true;
+    let busy = false;
     const symbols = trackedKey.split(',');
 
     const loadQuotes = async () => {
+      if (busy) return;
+      busy = true;
       try {
         const liveList = await fetchLiveQuotes(symbols);
         if (!active) return;
@@ -341,10 +403,13 @@ export default function App() {
         });
       } catch {
         // Preserve latest cached ticks
+      } finally {
+        busy = false;
       }
     };
     void loadQuotes();
-    const timer = setInterval(loadQuotes, 5000);
+    const intervalMs = isStaticHostMode() ? 10000 : 2000;
+    const timer = setInterval(loadQuotes, intervalMs);
     return () => {
       active = false;
       clearInterval(timer);
@@ -354,9 +419,13 @@ export default function App() {
   // 5. Real-Time OHLCV Chart & Technicals Polling for Selected Stock
   useEffect(() => {
     let active = true;
+    let busy = false;
+    let firstLoad = true;
     setChartLoading(true);
 
     const loadChart = async () => {
+      if (busy) return;
+      busy = true;
       try {
         const data = await fetchStockChart(
           selectedSymbol,
@@ -367,18 +436,26 @@ export default function App() {
         setChartData(data);
         setQuotesMap((prev) => ({ ...prev, [data.quote.symbol]: data.quote }));
       } catch (err) {
-        if (active) {
+        if (active && firstLoad) {
           pushToast(
             err instanceof Error ? err.message : 'Unable to load chart.',
             'error'
           );
         }
       } finally {
+        busy = false;
+        firstLoad = false;
         if (active) setChartLoading(false);
       }
     };
     void loadChart();
-    const timer = setInterval(loadChart, chartRange.range === '1d' ? 8000 : 25000);
+    const pollMs =
+      chartRange.range === '1d'
+        ? isStaticHostMode()
+          ? 15000
+          : 4000
+        : 30000;
+    const timer = setInterval(loadChart, pollMs);
     return () => {
       active = false;
       clearInterval(timer);
@@ -506,7 +583,7 @@ export default function App() {
 
   // 7b. Live Price Alert Auto-Trigger Engine
   useEffect(() => {
-    if (!user) return;
+    if (!isSignedIn) return;
     const activeAlertsList = alerts.filter((a) => a.status === 'ACTIVE');
     if (activeAlertsList.length === 0) return;
 
@@ -521,21 +598,25 @@ export default function App() {
 
       if (hit) {
         triggeringAlertsRef.current.add(al.id);
-        triggerPriceAlert(user.uid, al.id)
-          .then(() => {
-            pushToast(
-              `Alert hit: ${al.symbol.replace(/\.(NS|BO)$/, '')} ${
-                al.condition === 'ABOVE' ? 'above' : 'below'
-              } ${formatINR(al.targetPrice)} (LTP ${formatINR(q.price)})`,
-              'info'
-            );
-          })
-          .finally(() => {
-            triggeringAlertsRef.current.delete(al.id);
-          });
+        const toastMsg = `Alert hit: ${al.symbol.replace(/\.(NS|BO)$/, '')} ${
+          al.condition === 'ABOVE' ? 'above' : 'below'
+        } ${formatINR(al.targetPrice)} (LTP ${formatINR(q.price)})`;
+
+        if (user) {
+          triggerPriceAlert(user.uid, al.id)
+            .then(() => pushToast(toastMsg, 'info'))
+            .finally(() => {
+              triggeringAlertsRef.current.delete(al.id);
+            });
+        } else if (localStateRef.current) {
+          const next = localTriggerAlert(localStateRef.current, al.id);
+          applyLocalState(next);
+          pushToast(toastMsg, 'info');
+          triggeringAlertsRef.current.delete(al.id);
+        }
       }
     }
-  }, [user, alerts, quotesMap, pushToast]);
+  }, [isSignedIn, user, alerts, quotesMap, pushToast, applyLocalState]);
 
   // 7. Automatic Live Pending Order Trigger Engine (LIMIT / SL / SL_M) — active only during live NSE/BSE hours
   useEffect(() => {
@@ -565,25 +646,29 @@ export default function App() {
 
       if (triggered) {
         executingOrdersRef.current.add(ord.id);
-        executeTriggeredPendingOrder(account, holdings, ord, ltp)
-          .then((ok) => {
-            if (ok) {
-              const slNote =
-                ord.side === 'BUY' && (ord.stopLossPrice ?? 0) > 0
-                  ? ` · Auto SL armed @ ${formatINR(ord.stopLossPrice!)}`
-                  : '';
-              pushToast(
-                `Triggered: ${ord.side} ${ord.quantity} ${ord.symbol.replace(/\.(NS|BO)$/, '')} at ${formatINR(ltp)}${slNote}`,
-                'success'
-              );
-            }
-          })
-          .finally(() => {
-            executingOrdersRef.current.delete(ord.id);
-          });
+        const slNote =
+          ord.side === 'BUY' && (ord.stopLossPrice ?? 0) > 0
+            ? ` · Auto SL armed @ ${formatINR(ord.stopLossPrice!)}`
+            : '';
+        const fillMsg = `Triggered: ${ord.side} ${ord.quantity} ${ord.symbol.replace(/\.(NS|BO)$/, '')} at ${formatINR(ltp)}${slNote}`;
+
+        if (user) {
+          executeTriggeredPendingOrder(account, holdings, ord, ltp)
+            .then((ok) => {
+              if (ok) pushToast(fillMsg, 'success');
+            })
+            .finally(() => {
+              executingOrdersRef.current.delete(ord.id);
+            });
+        } else if (localStateRef.current) {
+          const { nextState, executed } = localExecutePendingOrder(localStateRef.current, ord, ltp);
+          applyLocalState(nextState);
+          if (executed) pushToast(fillMsg, 'success');
+          executingOrdersRef.current.delete(ord.id);
+        }
       }
     }
-  }, [account, holdings, orders, quotesMap, marketStatus, pushToast]);
+  }, [user, account, holdings, orders, quotesMap, marketStatus, pushToast, applyLocalState]);
 
   // Compute live Net Worth for header & leaderboard sync
   const liveNetWorth = useMemo(() => {
@@ -597,7 +682,12 @@ export default function App() {
 
   // Sync public leaderboard snapshot whenever trade count or net worth settles
   useEffect(() => {
-    if (!account || !accountInitialized) return;
+    if (!account) return;
+    if (isLocalMode) {
+      setLeaderboard(buildLocalLeaderboard(account, liveNetWorth));
+      return;
+    }
+    if (!accountInitialized) return;
     const timer = setTimeout(() => {
       void syncLeaderboardSnapshot(
         account.uid,
@@ -609,6 +699,7 @@ export default function App() {
     }, 2500);
     return () => clearTimeout(timer);
   }, [
+    isLocalMode,
     account?.uid,
     account?.displayName,
     account?.totalTrades,
@@ -618,19 +709,49 @@ export default function App() {
   ]);
 
   // Auth Handlers
+  const handleStartLocalAccount = useCallback(
+    (nameOverride?: string) => {
+      const existing = loadLocalTraderState();
+      const next = existing ?? createLocalTraderState(nameOverride ?? localTraderName);
+      applyLocalState(next);
+      setSignInModalOpen(false);
+      pushToast(
+        `Welcome ${next.account.displayName}! ₹5,00,000 virtual capital active (saved in browser).`,
+        'success'
+      );
+    },
+    [localTraderName, applyLocalState, pushToast]
+  );
+
+  const handleOpenSignIn = useCallback(() => {
+    setSignInModalOpen(true);
+  }, []);
+
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
     try {
       await signInWithPopup(auth, googleProvider);
-      pushToast('Signed in with Google. ₹5,00,000 virtual capital active.', 'success');
+      setSignInModalOpen(false);
+      pushToast('Signed in with Google. ₹5,00,000 cloud account active.', 'success');
     } catch (err: any) {
-      if (err?.code === 'auth/unauthorized-domain') {
+      const code = err?.code || '';
+      if (
+        code === 'auth/unauthorized-domain' ||
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/internal-error'
+      ) {
+        // Never leave the trader locked out on GitHub Pages or external hosts
+        const existing = loadLocalTraderState();
+        const next = existing ?? createLocalTraderState(localTraderName);
+        applyLocalState(next);
+        setSignInModalOpen(false);
         pushToast(
-          `Authorize "${window.location.hostname}" in Firebase Console → Authentication → Settings → Authorized domains.`,
-          'error'
+          'Google OAuth is not authorized on this domain yet — activated Instant ₹5,00,000 Browser Account so you can trade immediately.',
+          'info'
         );
-      } else if (err?.code !== 'auth/popup-closed-by-user') {
-        pushToast('Google Sign-In failed. Please try again.', 'error');
+      } else if (code !== 'auth/popup-closed-by-user') {
+        pushToast('Google Sign-In failed. Use Instant ₹5,00,000 Account below to start trading.', 'error');
       }
     } finally {
       setAuthLoading(false);
@@ -639,7 +760,12 @@ export default function App() {
 
   const handleSignOut = async () => {
     setProfileOpen(false);
-    await signOut(auth);
+    if (user) {
+      await signOut(auth);
+    } else {
+      clearLocalTraderState();
+      applyLocalState(null);
+    }
     pushToast('Signed out of StockerPro.', 'info');
   };
 
@@ -660,40 +786,64 @@ export default function App() {
   const handleAddSymbolToWatchlist = async (symbol: string) => {
     if (!activeWatchlist) return;
     const nextSymbols = Array.from(new Set([symbol, ...activeWatchlist.symbols])).slice(0, 50);
-    if (!user) {
-      setWatchlists((prev) =>
-        prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
-      );
-      pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} pinned to ${activeWatchlist.name}.`, 'info');
+    if (user) {
+      await updateWatchlistSymbols(user.uid, activeWatchlist.id, nextSymbols);
+      pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} added to ${activeWatchlist.name}.`, 'success');
       return;
     }
-    await updateWatchlistSymbols(user.uid, activeWatchlist.id, nextSymbols);
-    pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} added to ${activeWatchlist.name}.`, 'success');
+    if (localStateRef.current) {
+      applyLocalState(localUpdateWatchlistSymbols(localStateRef.current, activeWatchlist.id, nextSymbols));
+      pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} added to ${activeWatchlist.name}.`, 'success');
+      return;
+    }
+    setWatchlists((prev) =>
+      prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
+    );
+    pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} pinned to ${activeWatchlist.name}.`, 'info');
   };
 
   const handleRemoveSymbolFromWatchlist = async (symbol: string) => {
     if (!activeWatchlist) return;
     const nextSymbols = activeWatchlist.symbols.filter((s) => s !== symbol);
-    if (!user) {
-      setWatchlists((prev) =>
-        prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
-      );
+    if (user) {
+      await updateWatchlistSymbols(user.uid, activeWatchlist.id, nextSymbols);
       return;
     }
-    await updateWatchlistSymbols(user.uid, activeWatchlist.id, nextSymbols);
+    if (localStateRef.current) {
+      applyLocalState(localUpdateWatchlistSymbols(localStateRef.current, activeWatchlist.id, nextSymbols));
+      return;
+    }
+    setWatchlists((prev) =>
+      prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
+    );
   };
 
   const handleCreateWatchlist = async (name: string) => {
-    if (!user) return;
-    const newId = await createWatchlist(user.uid, name, watchlists.length);
-    setActiveWatchlistId(newId);
-    pushToast(`Created watchlist "${name}".`, 'success');
+    if (user) {
+      const newId = await createWatchlist(user.uid, name, watchlists.length);
+      setActiveWatchlistId(newId);
+      pushToast(`Created watchlist "${name}".`, 'success');
+      return;
+    }
+    if (localStateRef.current) {
+      const { nextState, newId } = localCreateWatchlist(localStateRef.current, name);
+      applyLocalState(nextState);
+      setActiveWatchlistId(newId);
+      pushToast(`Created watchlist "${name}".`, 'success');
+    }
   };
 
   const handleDeleteWatchlist = async (id: string) => {
-    if (!user || watchlists.length <= 1) return;
-    await removeWatchlist(user.uid, id);
-    pushToast('Watchlist deleted.', 'info');
+    if (watchlists.length <= 1) return;
+    if (user) {
+      await removeWatchlist(user.uid, id);
+      pushToast('Watchlist deleted.', 'info');
+      return;
+    }
+    if (localStateRef.current) {
+      applyLocalState(localRemoveWatchlist(localStateRef.current, id));
+      pushToast('Watchlist deleted.', 'info');
+    }
   };
 
   // Order Submission Handler
@@ -709,18 +859,18 @@ export default function App() {
     note: string;
   }) => {
     if (!account) {
-      await handleGoogleSignIn();
+      setSignInModalOpen(true);
       return;
     }
     const quote = chartData?.quote ?? quotesMap[selectedSymbol];
     if (!quote) throw new Error('Waiting for real-time NSE/BSE quote.');
 
-    const res = await placeSimulatedOrder({
+    const orderParams = {
       account,
       holdings,
       symbol: quote.symbol,
       name: quote.name,
-      exchange: quote.exchange === 'BSE' ? 'BSE' : 'NSE',
+      exchange: (quote.exchange === 'BSE' ? 'BSE' : 'NSE') as 'NSE' | 'BSE',
       side: payload.side,
       orderType: payload.orderType,
       productType: payload.productType,
@@ -732,8 +882,16 @@ export default function App() {
       isMarketOpen: marketStatus?.isOpen ?? true,
       allowOffMarketFill: payload.allowOffMarketFill,
       note: payload.note,
-    });
-    pushToast(res.message, res.status === 'EXECUTED' ? 'success' : 'info');
+    };
+
+    if (user) {
+      const res = await placeSimulatedOrder(orderParams);
+      pushToast(res.message, res.status === 'EXECUTED' ? 'success' : 'info');
+    } else if (localStateRef.current) {
+      const { nextState, result } = localPlaceOrder(localStateRef.current, orderParams);
+      applyLocalState(nextState);
+      pushToast(result.message, result.status === 'EXECUTED' ? 'success' : 'info');
+    }
   };
 
   // Memoized props for StockChart so live quote ticks never recreate the chart instance
@@ -834,14 +992,14 @@ export default function App() {
 
           {/* Zone 3: 1 Primary Action / Account Control */}
           <div className="relative shrink-0">
-            {!user ? (
+            {!isSignedIn ? (
               <button
                 type="button"
                 disabled={authLoading}
-                onClick={handleGoogleSignIn}
+                onClick={handleOpenSignIn}
                 className="px-3.5 py-1.5 rounded-md bg-[#00D09C] hover:bg-[#0AE0A9] text-[#041A13] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
               >
-                {authLoading ? 'Signing in...' : 'Sign in with Google'}
+                {authLoading ? 'Signing in...' : 'Sign In · ₹5L'}
               </button>
             ) : (
               <div>
@@ -853,7 +1011,7 @@ export default function App() {
                   <span className="hidden sm:inline text-xs font-mono-num font-semibold text-[#00D09C]">
                     {formatINR(account?.cashBalance ?? INITIAL_VIRTUAL_CAPITAL, 0)}
                   </span>
-                  {user.photoURL ? (
+                  {user?.photoURL ? (
                     <img
                       src={user.photoURL}
                       alt={user.displayName || 'Trader profile'}
@@ -862,7 +1020,9 @@ export default function App() {
                     />
                   ) : (
                     <div className="w-6 h-6 rounded-full bg-[#8B6CF6] text-white text-[11px] font-bold flex items-center justify-center">
-                      {(user.displayName || user.email || 'T').charAt(0).toUpperCase()}
+                      {(account?.displayName || user?.displayName || user?.email || 'T')
+                        .charAt(0)
+                        .toUpperCase()}
                     </div>
                   )}
                 </button>
@@ -871,9 +1031,11 @@ export default function App() {
                   <div className="absolute right-0 mt-2 w-64 glass-popover rounded-lg p-4 z-50">
                     <div className="pb-3 border-b border-[#231F35]">
                       <div className="text-sm font-semibold text-[#F3F2F8] truncate">
-                        {account?.displayName || user.displayName || 'Trader'}
+                        {account?.displayName || user?.displayName || 'Trader'}
                       </div>
-                      <div className="text-xs text-[#766F8E] truncate">{user.email}</div>
+                      <div className="text-xs text-[#766F8E] truncate">
+                        {user?.email || 'Browser Account · Saved Locally'}
+                      </div>
                     </div>
                     <div className="py-3 space-y-1.5 text-xs border-b border-[#231F35] font-mono-num">
                       <div className="flex justify-between">
@@ -887,10 +1049,22 @@ export default function App() {
                         </span>
                       </div>
                     </div>
+                    {isLocalMode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfileOpen(false);
+                          void handleGoogleSignIn();
+                        }}
+                        className="w-full mt-3 py-2 rounded-md bg-[#8B6CF6]/18 hover:bg-[#8B6CF6]/28 text-[#DDD6FE] text-xs font-medium cursor-pointer"
+                      >
+                        Switch to Google Cloud Sync
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleSignOut}
-                      className="w-full mt-3 flex items-center justify-center gap-2 py-2 rounded-md bg-[#EB5B6F]/12 hover:bg-[#EB5B6F]/20 text-[#F59BA7] text-xs font-medium cursor-pointer"
+                      className="w-full mt-2 flex items-center justify-center gap-2 py-2 rounded-md bg-[#EB5B6F]/12 hover:bg-[#EB5B6F]/20 text-[#F59BA7] text-xs font-medium cursor-pointer"
                     >
                       <LogOut className="w-3.5 h-3.5" />
                       Sign Out
@@ -1023,7 +1197,7 @@ export default function App() {
                 quotesMap={quotesMap}
                 selectedSymbol={selectedSymbol}
                 onSelectStock={handleSelectStock}
-                isAuthenticated={Boolean(user)}
+                isAuthenticated={isSignedIn}
               />
             </div>
 
@@ -1116,25 +1290,41 @@ export default function App() {
                 onRequestedTabHandled={() => setRequestedDetailTab(null)}
                 news={stockNews}
                 alerts={alerts}
-                isAuthenticated={Boolean(user)}
-                onSignIn={handleGoogleSignIn}
+                isAuthenticated={isSignedIn}
+                onSignIn={handleOpenSignIn}
                 onCreateAlert={async (condition: AlertCondition, targetPrice: number) => {
-                  if (!user || !activeQuote) return;
-                  await createPriceAlert(
-                    user.uid,
-                    activeQuote.symbol,
-                    activeQuote.name,
-                    condition,
-                    targetPrice
-                  );
+                  if (!isSignedIn || !activeQuote) return;
+                  if (user) {
+                    await createPriceAlert(
+                      user.uid,
+                      activeQuote.symbol,
+                      activeQuote.name,
+                      condition,
+                      targetPrice
+                    );
+                  } else if (localStateRef.current) {
+                    applyLocalState(
+                      localCreateAlert(
+                        localStateRef.current,
+                        activeQuote.symbol,
+                        activeQuote.name,
+                        condition,
+                        targetPrice
+                      )
+                    );
+                  }
                   pushToast(
                     `Alert set: ${activeQuote.shortSymbol} ${condition.toLowerCase()} ${formatINR(targetPrice)}`,
                     'success'
                   );
                 }}
                 onDeleteAlert={async (alertId: string) => {
-                  if (!user) return;
-                  await deletePriceAlert(user.uid, alertId);
+                  if (!isSignedIn) return;
+                  if (user) {
+                    await deletePriceAlert(user.uid, alertId);
+                  } else if (localStateRef.current) {
+                    applyLocalState(localDeleteAlert(localStateRef.current, alertId));
+                  }
                   pushToast('Price alert removed.', 'info');
                 }}
               />
@@ -1150,8 +1340,8 @@ export default function App() {
                 initialSide={orderSideIntent}
                 initialOrderType={orderTypeIntent}
                 intentVersion={intentVersion}
-                isAuthenticated={Boolean(user)}
-                onSignIn={handleGoogleSignIn}
+                isAuthenticated={isSignedIn}
+                onSignIn={handleOpenSignIn}
                 onSubmitOrder={handleSubmitOrder}
               />
             </div>
@@ -1178,12 +1368,16 @@ export default function App() {
             holdings={holdings}
             orders={orders}
             quotesMap={quotesMap}
-            isAuthenticated={Boolean(user)}
-            onSignIn={handleGoogleSignIn}
+            isAuthenticated={isSignedIn}
+            onSignIn={handleOpenSignIn}
             onSelectStock={handleSelectStock}
             onToggleBrokerage={async (enabled) => {
-              if (!user) return;
-              await toggleBrokeragePreference(user.uid, enabled);
+              if (!isSignedIn) return;
+              if (user) {
+                await toggleBrokeragePreference(user.uid, enabled);
+              } else if (localStateRef.current) {
+                applyLocalState(localToggleBrokerage(localStateRef.current, enabled));
+              }
               pushToast(
                 `Indian brokerage & STT simulation ${enabled ? 'enabled' : 'disabled'}.`,
                 'info'
@@ -1191,7 +1385,11 @@ export default function App() {
             }}
             onResetAccount={async () => {
               if (!account) return;
-              await resetVirtualAccount(account);
+              if (user) {
+                await resetVirtualAccount(account);
+              } else if (localStateRef.current) {
+                applyLocalState(localResetAccount(localStateRef.current));
+              }
               pushToast('Account reset to ₹5,00,000 virtual capital.', 'success');
             }}
           />
@@ -1200,16 +1398,24 @@ export default function App() {
         {activeTab === 'orders' && (
           <OrdersView
             orders={orders}
-            isAuthenticated={Boolean(user)}
-            onSignIn={handleGoogleSignIn}
+            isAuthenticated={isSignedIn}
+            onSignIn={handleOpenSignIn}
             onCancelOrder={async (orderId) => {
-              if (!user) return;
-              await cancelPendingOrder(user.uid, orderId);
+              if (!isSignedIn) return;
+              if (user) {
+                await cancelPendingOrder(user.uid, orderId);
+              } else if (localStateRef.current) {
+                applyLocalState(localCancelPendingOrder(localStateRef.current, orderId));
+              }
               pushToast('Pending order cancelled.', 'info');
             }}
             onModifyOrder={async (order, updates) => {
-              if (!user) return;
-              await modifyPendingOrder(user.uid, order, updates);
+              if (!isSignedIn) return;
+              if (user) {
+                await modifyPendingOrder(user.uid, order, updates);
+              } else if (localStateRef.current) {
+                applyLocalState(localModifyPendingOrder(localStateRef.current, order, updates));
+              }
               pushToast(
                 `Updated pending order for ${order.symbol.replace(/\.(NS|BO)$/, '')}.`,
                 'success'
@@ -1222,9 +1428,9 @@ export default function App() {
         {activeTab === 'leaderboard' && (
           <LeaderboardView
             entries={leaderboard}
-            currentUid={user?.uid}
-            isAuthenticated={Boolean(user)}
-            onSignIn={handleGoogleSignIn}
+            currentUid={activeUid ?? undefined}
+            isAuthenticated={isSignedIn}
+            onSignIn={handleOpenSignIn}
           />
         )}
       </main>
@@ -1236,6 +1442,83 @@ export default function App() {
           <span>Educational paper trading only · Live exchange market quotes</span>
         </div>
       </footer>
+
+      {/* Compact Sign-In Modal (Instant Browser ₹5L Account + Google Cloud Sync) */}
+      {signInModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setSignInModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md glass-popover rounded-xl border border-[#2E2747] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#231F35]">
+              <div>
+                <h2 className="text-base font-display font-bold text-[#F3F2F8]">
+                  Start Trading on Stocker<span className="text-[#00D09C]">Pro</span>
+                </h2>
+                <p className="text-xs text-[#8B84A3] mt-1">
+                  Begin immediately with ₹5,00,000 virtual capital on live NSE/BSE prices.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSignInModalOpen(false)}
+                className="text-[#766F8E] hover:text-white cursor-pointer p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              className="mt-4 space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleStartLocalAccount(localTraderName);
+              }}
+            >
+              <div>
+                <label className="block text-[11px] font-medium text-[#9B95B2] mb-1.5">
+                  Instant Account · Trader Name (No Setup Needed)
+                </label>
+                <input
+                  type="text"
+                  value={localTraderName}
+                  onChange={(e) => setLocalTraderName(e.target.value)}
+                  maxLength={60}
+                  placeholder="Enter your trader name"
+                  className="w-full px-3 py-2 rounded-md bg-[#120F1D] border border-[#2A2440] text-sm text-[#F3F2F8] focus:outline-none focus:border-[#00D09C]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-md bg-[#00D09C] hover:bg-[#0AE0A9] text-[#041A13] text-xs font-bold transition-colors cursor-pointer"
+              >
+                Start Instant ₹5,00,000 Account
+              </button>
+              <p className="text-[11px] text-[#766F8E]">
+                Saves portfolio, orders, stop-losses, watchlists & alerts directly in your browser. Works on any host without OAuth setup.
+              </p>
+            </form>
+
+            <div className="my-4 flex items-center gap-3">
+              <div className="h-px flex-1 bg-[#231F35]" />
+              <span className="text-[10px] uppercase tracking-wider text-[#6B6582]">or</span>
+              <div className="h-px flex-1 bg-[#231F35]" />
+            </div>
+
+            <button
+              type="button"
+              disabled={authLoading}
+              onClick={() => void handleGoogleSignIn()}
+              className="w-full py-2.5 rounded-md bg-[#1A162B] hover:bg-[#231D3A] border border-[#342C52] text-[#F3F2F8] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {authLoading ? 'Connecting to Google...' : 'Continue with Google (Cloud Sync)'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Frosted Glass Toast Notifications */}
       {toasts.length > 0 && (
