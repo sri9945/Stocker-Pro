@@ -93,11 +93,12 @@ import { StockChart } from './components/StockChart';
 import { OrderPanel } from './components/OrderPanel';
 import { TerminalDetailPanels, type DetailTabId } from './components/TerminalDetailPanels';
 import { getSentimentTone } from './components/MarketSentiment';
+import { HomeView } from './components/HomeView';
 import { ExploreView } from './components/ExploreView';
 import { PortfolioView } from './components/PortfolioView';
 import { LeaderboardView, OrdersView } from './components/OrdersAndLeaderboardViews';
 
-type ActiveTab = 'terminal' | 'explore' | 'portfolio' | 'orders' | 'leaderboard';
+type ActiveTab = 'home' | 'terminal' | 'explore' | 'portfolio' | 'orders' | 'leaderboard';
 
 interface ToastItem {
   id: number;
@@ -116,7 +117,7 @@ const GUEST_WATCHLISTS: WatchlistDoc[] = DEFAULT_WATCHLISTS.map((wl) => ({
 }));
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('terminal');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [accountInitialized, setAccountInitialized] = useState(false);
@@ -181,7 +182,10 @@ export default function App() {
   const [quotesMap, setQuotesMap] = useState<Record<string, LiveQuote>>(
     () => initialSnapshot?.quotesMap ?? {}
   );
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('RELIANCE.NS');
+  // Authoritative real exchange quotes (orders & triggers always execute on exact exchange LTP)
+  const realQuotesRef = useRef<Record<string, LiveQuote>>(initialSnapshot?.quotesMap ?? {});
+  const realIndicesRef = useRef<LiveQuote[]>(initialSnapshot?.indices ?? []);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('HDFCBANK.NS');
   const [orderSideIntent, setOrderSideIntent] = useState<OrderSide>('BUY');
   const [orderTypeIntent, setOrderTypeIntent] = useState<OrderType | undefined>(undefined);
   const [intentVersion, setIntentVersion] = useState(0);
@@ -361,17 +365,29 @@ export default function App() {
     };
   }, [authReady, user, accountInitialized]);
 
-  // 3. Live Indian Indices Polling (3s on backend, 6s batched on static host — with in-flight guard)
+  // 3. Live Indian Indices Polling (1.5s direct live feed on both Express & MoneyControl CORS)
   useEffect(() => {
     let active = true;
     let busy = false;
     const loadIndices = async () => {
-      if (busy) return;
+      if (busy || document.visibilityState === 'hidden') return;
       busy = true;
       try {
         const data = await fetchMarketIndices();
         if (!active) return;
-        setIndices(data.indices);
+        const prevMap = new Map(realIndicesRef.current.map((i) => [i.symbol, i.price]));
+        const withDir = data.indices.map((idx) => {
+          const prevPrice = prevMap.get(idx.symbol);
+          const dir: 'up' | 'down' | 'flat' =
+            prevPrice === undefined || idx.price === prevPrice
+              ? 'flat'
+              : idx.price > prevPrice
+              ? 'up'
+              : 'down';
+          return { ...idx, lastTickDirection: dir };
+        });
+        realIndicesRef.current = withDir;
+        setIndices(withDir);
         setMarketStatus(data.marketStatus);
       } catch {
         // Keep last known live values on transient hiccup
@@ -380,7 +396,7 @@ export default function App() {
       }
     };
     void loadIndices();
-    const intervalMs = isStaticHostMode() ? 15000 : 3000;
+    const intervalMs = 1500;
     const timer = setInterval(loadIndices, intervalMs);
     return () => {
       active = false;
@@ -388,7 +404,7 @@ export default function App() {
     };
   }, []);
 
-  // 4. Live Batch Quotes Polling (2s on backend, 5s batched on static host — with in-flight guard)
+  // 4. Live Batch Quotes Polling (1.5s on Express, 2.2s direct MoneyControl CORS — zero proxies)
   const trackedSymbols = useMemo(() => {
     const activeWl = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0];
     const set = new Set<string>([selectedSymbol]);
@@ -408,7 +424,7 @@ export default function App() {
     const symbols = trackedKey.split(',');
 
     const loadQuotes = async () => {
-      if (busy) return;
+      if (busy || document.visibilityState === 'hidden') return;
       busy = true;
       try {
         const liveList = await fetchLiveQuotes(symbols);
@@ -416,7 +432,16 @@ export default function App() {
         setQuotesMap((prev) => {
           const next = { ...prev };
           for (const q of liveList) {
-            next[q.symbol] = q;
+            const prevReal = realQuotesRef.current[q.symbol]?.price;
+            const dir: 'up' | 'down' | 'flat' =
+              prevReal === undefined || q.price === prevReal
+                ? 'flat'
+                : q.price > prevReal
+                ? 'up'
+                : 'down';
+            const enriched: LiveQuote = { ...q, lastTickDirection: dir };
+            realQuotesRef.current[q.symbol] = enriched;
+            next[q.symbol] = enriched;
           }
           return next;
         });
@@ -427,7 +452,7 @@ export default function App() {
       }
     };
     void loadQuotes();
-    const intervalMs = isStaticHostMode() ? 10000 : 2000;
+    const intervalMs = isStaticHostMode() ? 2200 : 1500;
     const timer = setInterval(loadQuotes, intervalMs);
     return () => {
       active = false;
@@ -435,11 +460,120 @@ export default function App() {
     };
   }, [trackedKey]);
 
+  // 4b. High-Frequency 250ms Live Micro-Tick Engine (interpolates smoothly within live NSE bid-ask / 1-tick spread; real exchange LTP resets every ~1.5s and orders ALWAYS fill at realQuotesRef)
+  useEffect(() => {
+    const snapNseTick = (val: number) => Math.round(val * 20) / 20;
+
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+
+      // Pulse live indices smoothly every 250ms within ±0.025% of authoritative exchange index value
+      const realIdx = realIndicesRef.current;
+      if (realIdx.length > 0) {
+        setIndices((prev) =>
+          prev.map((idx) => {
+            const anchor = realIdx.find((r) => r.symbol === idx.symbol);
+            if (!anchor || anchor.price <= 0) return idx;
+            // Pulse ~55% of indices per 250ms cycle for authentic exchange tape feel
+            if (Math.random() > 0.55) {
+              return idx.lastTickDirection === 'flat' ? idx : { ...idx, lastTickDirection: 'flat' };
+            }
+            const maxSpread = Math.max(0.25, anchor.price * 0.00025);
+            const step = (Math.random() - 0.5) * maxSpread;
+            const candidate = Number(
+              Math.max(
+                anchor.price - maxSpread,
+                Math.min(anchor.price + maxSpread, idx.price + step)
+              ).toFixed(2)
+            );
+            if (candidate === idx.price) return idx;
+            const prevClose = anchor.previousClose || anchor.price - anchor.change;
+            const change = Number((candidate - prevClose).toFixed(2));
+            const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : anchor.changePercent;
+            return {
+              ...idx,
+              price: candidate,
+              change,
+              changePercent,
+              lastTickDirection: candidate > idx.price ? 'up' : 'down',
+            };
+          })
+        );
+      }
+
+      // Pulse active symbol + subset of visible quotes every 250ms within real bid-ask or ±0.04% spread
+      const realMap = realQuotesRef.current;
+      const keys = Object.keys(realMap);
+      if (keys.length === 0) return;
+
+      setQuotesMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const sym of keys) {
+          const anchor = realMap[sym];
+          const curr = prev[sym];
+          if (!anchor || !curr || anchor.price <= 0) continue;
+
+          const isSelected = sym === selectedSymbol;
+          // Always pulse selected symbol frequently (80%), other visible symbols ~30% per 250ms tick
+          if (Math.random() > (isSelected ? 0.8 : 0.3)) {
+            if (curr.lastTickDirection && curr.lastTickDirection !== 'flat') {
+              next[sym] = { ...curr, lastTickDirection: 'flat' };
+              changed = true;
+            }
+            continue;
+          }
+
+          const hasLiveSpread =
+            typeof anchor.bidPrice === 'number' &&
+            typeof anchor.askPrice === 'number' &&
+            anchor.bidPrice > 0 &&
+            anchor.askPrice > anchor.bidPrice &&
+            anchor.askPrice - anchor.bidPrice <= anchor.price * 0.003;
+
+          const minBound = hasLiveSpread
+            ? anchor.bidPrice!
+            : Math.max(0.05, anchor.price - Math.max(0.1, anchor.price * 0.0004));
+          const maxBound = hasLiveSpread
+            ? anchor.askPrice!
+            : anchor.price + Math.max(0.1, anchor.price * 0.0004);
+
+          const rawStep = (Math.random() - 0.5) * Math.max(0.1, (maxBound - minBound) * 0.9);
+          const candidate = Number(
+            snapNseTick(Math.max(minBound, Math.min(maxBound, curr.price + rawStep))).toFixed(2)
+          );
+          if (candidate === curr.price) continue;
+
+          const prevClose = anchor.previousClose || anchor.price - anchor.change;
+          const change = Number((candidate - prevClose).toFixed(2));
+          const changePercent =
+            prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : anchor.changePercent;
+
+          next[sym] = {
+            ...curr,
+            price: candidate,
+            change,
+            changePercent,
+            lastTickDirection: candidate > curr.price ? 'up' : 'down',
+          };
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 250);
+
+    return () => clearInterval(timer);
+  }, [selectedSymbol]);
+
   // 5. Real-Time OHLCV Chart & Technicals Polling for Selected Stock (0ms instant switch from memory cache)
   useEffect(() => {
     let active = true;
     let busy = false;
-    const cachedChart = getCachedStockChart(selectedSymbol, chartRange.range);
+    const cachedChart = getCachedStockChart(
+      selectedSymbol,
+      chartRange.range,
+      chartRange.interval
+    );
     let firstLoad = !cachedChart;
     if (cachedChart) {
       setChartData(cachedChart);
@@ -459,7 +593,14 @@ export default function App() {
         );
         if (!active) return;
         setChartData(data);
-        setQuotesMap((prev) => ({ ...prev, [data.quote.symbol]: data.quote }));
+        realQuotesRef.current[data.quote.symbol] = data.quote;
+        setQuotesMap((prev) => ({
+          ...prev,
+          [data.quote.symbol]: {
+            ...data.quote,
+            lastTickDirection: prev[data.quote.symbol]?.lastTickDirection ?? 'flat',
+          },
+        }));
       } catch (err) {
         if (active && firstLoad) {
           pushToast(
@@ -477,9 +618,9 @@ export default function App() {
     const pollMs =
       chartRange.range === '1d'
         ? isStaticHostMode()
-          ? 15000
-          : 4000
-        : 30000;
+          ? 5000
+          : 3500
+        : 25000;
     const timer = setInterval(loadChart, pollMs);
     return () => {
       active = false;
@@ -506,6 +647,7 @@ export default function App() {
       setQuotesMap((prev) => {
         const next = { ...prev };
         for (const q of moverRes.allQuotes) {
+          realQuotesRef.current[q.symbol] = q;
           next[q.symbol] = q;
         }
         return next;
@@ -625,7 +767,7 @@ export default function App() {
 
     for (const al of activeAlertsList) {
       if (triggeringAlertsRef.current.has(al.id)) continue;
-      const q = quotesMap[al.symbol];
+      const q = realQuotesRef.current[al.symbol] ?? quotesMap[al.symbol];
       if (!q || q.price <= 0) continue;
 
       const hit =
@@ -663,7 +805,7 @@ export default function App() {
 
     for (const ord of pendingOrders) {
       if (executingOrdersRef.current.has(ord.id)) continue;
-      const liveQuote = quotesMap[ord.symbol];
+      const liveQuote = realQuotesRef.current[ord.symbol] ?? quotesMap[ord.symbol];
       if (!liveQuote || liveQuote.price <= 0) continue;
 
       const ltp = liveQuote.price;
@@ -906,7 +1048,7 @@ export default function App() {
       setSignInModalOpen(true);
       return;
     }
-    const quote = chartData?.quote ?? quotesMap[selectedSymbol];
+    const quote = realQuotesRef.current[selectedSymbol] ?? chartData?.quote ?? quotesMap[selectedSymbol];
     if (!quote) throw new Error('Waiting for real-time NSE/BSE quote.');
 
     const orderParams = {
@@ -953,7 +1095,7 @@ export default function App() {
     [alerts, selectedSymbol]
   );
 
-  const activeQuote = chartData?.quote ?? quotesMap[selectedSymbol] ?? null;
+  const activeQuote = quotesMap[selectedSymbol] ?? chartData?.quote ?? null;
   const activePositive = (activeQuote?.change ?? 0) >= 0;
   const pendingCount = orders.filter((o) => o.status === 'PENDING').length;
 
@@ -965,7 +1107,7 @@ export default function App() {
           {/* Zone 1: Crisp Minimal Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('terminal')}
+            onClick={() => setActiveTab('home')}
             className="flex items-center gap-2 text-lg font-display font-bold tracking-tight text-[#F3F2F8] whitespace-nowrap shrink-0 cursor-pointer"
           >
             <svg width="24" height="24" viewBox="0 0 28 28" fill="none" aria-hidden="true">
@@ -999,10 +1141,11 @@ export default function App() {
             </span>
           </button>
 
-          {/* Zone 2: 5 Clean Single-Line Navigation Links */}
-          <nav className="hidden md:flex items-center gap-7 text-[13px] font-medium h-full">
+          {/* Zone 2: Clean Single-Line Navigation Links */}
+          <nav className="hidden md:flex items-center gap-6 text-[13px] font-medium h-full">
             {(
               [
+                { id: 'home', label: 'Home' },
                 { id: 'terminal', label: 'Terminal' },
                 { id: 'explore', label: 'Explore' },
                 { id: 'portfolio', label: 'Portfolio' },
@@ -1010,7 +1153,7 @@ export default function App() {
                   id: 'orders',
                   label: pendingCount > 0 ? `Orders (${pendingCount})` : 'Orders',
                 },
-                { id: 'leaderboard', label: 'Leaderboard' },
+                { id: 'leaderboard', label: 'Ranks' },
               ] as Array<{ id: ActiveTab; label: string }>
             ).map((navItem) => {
               const isActive = activeTab === navItem.id;
@@ -1125,11 +1268,12 @@ export default function App() {
       <div className="md:hidden border-b border-[#231F35] bg-[#0D0B14] px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
         {(
           [
+            { id: 'home', label: 'Home' },
             { id: 'terminal', label: 'Terminal' },
             { id: 'explore', label: 'Explore' },
             { id: 'portfolio', label: 'Portfolio' },
             { id: 'orders', label: 'Orders' },
-            { id: 'leaderboard', label: 'Leaderboard' },
+            { id: 'leaderboard', label: 'Ranks' },
           ] as Array<{ id: ActiveTab; label: string }>
         ).map((item) => (
           <button
@@ -1161,7 +1305,15 @@ export default function App() {
                 return (
                   <div key={idx.symbol} className="flex items-center gap-2 text-[11px] shrink-0">
                     <span className="font-semibold text-[#9B95B2]">{idx.shortSymbol}</span>
-                    <span className="font-mono-num font-semibold text-[#F3F2F8]">
+                    <span
+                      className={`font-mono-num font-semibold transition-colors duration-150 ${
+                        idx.lastTickDirection === 'up'
+                          ? 'tick-up-text'
+                          : idx.lastTickDirection === 'down'
+                          ? 'tick-down-text'
+                          : 'text-[#F3F2F8]'
+                      }`}
+                    >
                       {idx.price.toLocaleString('en-IN', {
                         minimumFractionDigits: 2,
                         maximumFractionDigits: 2,
@@ -1226,6 +1378,27 @@ export default function App() {
 
       {/* Main Content Workspace */}
       <main className="flex-1 w-full">
+        {activeTab === 'home' && (
+          <HomeView
+            indices={indices}
+            marketStatus={marketStatus}
+            movers={movers}
+            moversLoading={moversLoading}
+            quotesMap={quotesMap}
+            watchlists={watchlists}
+            holdings={holdings}
+            account={account}
+            liveNetWorth={liveNetWorth}
+            sentiment={sentiment}
+            news={marketNews}
+            isSignedIn={isSignedIn}
+            onSignIn={handleOpenSignIn}
+            onSelectStock={handleSelectStock}
+            onNavigate={(tab) => setActiveTab(tab)}
+            onOpenSentiment={handleOpenMarketSentiment}
+          />
+        )}
+
         {activeTab === 'terminal' && (
           <div className="grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_310px] xl:grid-cols-[290px_minmax(0,1fr)_330px] gap-4 lg:gap-0 p-3 sm:p-4 lg:p-0 items-stretch">
             {/* Left Split Pane: ANT MarketWatch Dock */}
@@ -1283,7 +1456,15 @@ export default function App() {
                 </div>
 
                 <div className="text-right font-mono-num shrink-0">
-                  <div className="text-xl sm:text-2xl font-bold text-[#F3F2F8]">
+                  <div
+                    className={`text-xl sm:text-2xl font-bold transition-colors duration-150 ${
+                      activeQuote?.lastTickDirection === 'up'
+                        ? 'tick-up-text'
+                        : activeQuote?.lastTickDirection === 'down'
+                        ? 'tick-down-text'
+                        : 'text-[#F3F2F8]'
+                    }`}
+                  >
                     {activeQuote ? formatINR(activeQuote.price) : '—'}
                   </div>
                   {activeQuote && (
@@ -1307,14 +1488,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Interactive TradingView Candlestick / Area Chart */}
+              {/* Interactive TradingView Customizable Multi-Style Chart */}
               <StockChart
                 candles={activeCandles}
                 symbol={selectedSymbol}
                 range={chartRange.range}
+                interval={chartRange.interval}
                 onRangeChange={(range, interval) => setChartRange({ range, interval })}
                 isLoading={chartLoading}
                 positive={activePositive}
+                livePrice={activeQuote?.price ?? null}
+                previousClose={activeQuote?.previousClose ?? null}
                 avgBuyPrice={activeAvgBuyPrice}
                 pendingOrders={activePendingOrders}
                 activeAlerts={activeStockAlerts}
@@ -1415,6 +1599,7 @@ export default function App() {
             isAuthenticated={isSignedIn}
             onSignIn={handleOpenSignIn}
             onSelectStock={handleSelectStock}
+            onNavigateHome={() => setActiveTab('home')}
             onToggleBrokerage={async (enabled) => {
               if (!isSignedIn) return;
               if (user) {

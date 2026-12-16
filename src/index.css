@@ -70,3 +70,15 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #433B66;
 }
+
+/* Crisp real-time market tick highlights */
+.tick-up-text {
+  color: #34F5B8;
+  text-shadow: 0 0 10px rgba(0, 208, 156, 0.28);
+}
+
+.tick-down-text {
+  color: #FF7B8E;
+  text-shadow: 0 0 10px rgba(235, 91, 111, 0.28);
+}
+

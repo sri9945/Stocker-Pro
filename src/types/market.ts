@@ -16,6 +16,9 @@ export interface LiveQuote {
   fiftyTwoWeekLow: number;
   marketTime: number;
   sparkline: number[];
+  bidPrice?: number;
+  askPrice?: number;
+  lastTickDirection?: 'up' | 'down' | 'flat';
 }
 
 export interface CandlePoint {

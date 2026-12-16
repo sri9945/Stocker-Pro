@@ -357,7 +357,15 @@ export function WatchlistDock({
 
                 {/* Monospace LTP & % Change */}
                 <div className="text-right font-mono-num shrink-0 min-w-[74px]">
-                  <div className="text-xs font-semibold text-[#F3F2F8]">
+                  <div
+                    className={`text-xs font-semibold transition-colors duration-150 ${
+                      quote?.lastTickDirection === 'up'
+                        ? 'tick-up-text'
+                        : quote?.lastTickDirection === 'down'
+                        ? 'tick-down-text'
+                        : 'text-[#F3F2F8]'
+                    }`}
+                  >
                     {quote ? formatINR(quote.price) : '—'}
                   </div>
                   <div

@@ -28,7 +28,7 @@ app.get('/favicon.ico', (_req, res) => {
 
 // Allowed Indian market ticker regex: prevents path traversal or SSRF injection
 const SYMBOL_REGEX = /^[A-Z0-9.\-^&]{1,32}$/;
-const ALLOWED_RANGES = new Set(['1d', '5d', '1mo', '3mo', '6mo', '1y', '5y', 'max']);
+const ALLOWED_RANGES = new Set(['1d', '5d', '1w', '1mo', '3mo', '6mo', 'ytd', '1y', '3y', '5y', 'max']);
 const ALLOWED_INTERVALS = new Set(['1m', '2m', '5m', '15m', '30m', '60m', '1d', '1wk', '1mo']);
 
 const YAHOO_HOSTS = [
@@ -472,7 +472,7 @@ async function fetchYahooSparkServerBatch(symbols: string[]): Promise<LiveQuote[
       marketTime: Number(entry.end ?? Math.floor(Date.now() / 1000)),
       sparkline: closes.slice(-24).map((v) => Number(v.toFixed(2))),
     };
-    setCached(`quote:${sym}`, quote, 1500);
+    setCached(`quote:${sym}`, quote, 900);
     quotes.push(quote);
   }
   return quotes;
@@ -597,7 +597,7 @@ app.get('/api/market/indices', async (_req, res) => {
 
     const indices = await fetchYahooSparkServerBatch(INDEX_SYMBOLS.map((idx) => idx.symbol));
     if (indices.length > 0) {
-      setCached(cacheKey, indices, 2000);
+      setCached(cacheKey, indices, 1000);
     }
     res.json({ indices, marketStatus, timestamp: Date.now() });
   } catch {
@@ -635,17 +635,20 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
       return;
     }
 
-    const range = ALLOWED_RANGES.has(String(req.query.range || ''))
-      ? String(req.query.range)
-      : '1d';
+    const rawRange = String(req.query.range || '1d');
+    const range = ALLOWED_RANGES.has(rawRange) ? rawRange : '1d';
+    // Yahoo Finance expects '5d' for 1w and '2y'/'5y' for 3y
+    const yahooRange = range === '1w' ? '5d' : range === '3y' ? '5y' : range;
     const interval = ALLOWED_INTERVALS.has(String(req.query.interval || ''))
       ? String(req.query.interval)
       : range === '1d'
-      ? '5m'
-      : range === '5d'
+      ? '1m'
+      : range === '5d' || range === '1w'
       ? '15m'
       : range === '1mo'
       ? '60m'
+      : range === '5y' || range === 'max'
+      ? '1wk'
       : '1d';
 
     const cacheKey = `chart:${symbol}:${range}:${interval}`;
@@ -656,7 +659,7 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
     }
 
     const json = await fetchYahooJson(
-      `/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`
+      `/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${yahooRange}`
     );
     const result = json?.chart?.result?.[0];
     if (!result?.meta) {

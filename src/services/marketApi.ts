@@ -89,8 +89,12 @@ export function saveCachedMarketSnapshot(partial: Partial<CachedMarketSnapshot>)
   }
 }
 
-export function getCachedStockChart(symbol: string, range: string): StockChartResponse | null {
-  return chartMemoryCache.get(`${symbol}:${range}`) ?? null;
+export function getCachedStockChart(
+  symbol: string,
+  range: string,
+  interval?: string
+): StockChartResponse | null {
+  return chartMemoryCache.get(`${symbol}:${range}:${interval ?? 'default'}`) ?? null;
 }
 
 class StaticHostUnavailableError extends Error {
@@ -178,7 +182,7 @@ export async function fetchStockChart(
       ),
     () => staticFetchStockChart(symbol, range, interval)
   );
-  chartMemoryCache.set(`${symbol}:${range}`, res);
+  chartMemoryCache.set(`${symbol}:${range}:${interval}`, res);
   if (res.quote) {
     saveCachedMarketSnapshot({ quotesMap: { [res.quote.symbol]: res.quote } });
   }
