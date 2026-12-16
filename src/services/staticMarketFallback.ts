@@ -170,6 +170,17 @@ const MC_INDICES: Array<{
   { symbol: '^CRSMID', mcId: 'in;ccx', shortSymbol: 'MIDCAP 100', name: 'NIFTY MIDCAP 100' },
 ];
 
+const MC_TICKER_ALIASES: Record<string, string> = {
+  ZOMATO: 'ETERNAL',
+  TATAMOTORS: 'TMPV',
+  'MCDOWELL-N': 'UNITDSPR',
+  HDFC: 'HDFCBANK',
+  LTI: 'LTIM',
+  MINDTREE: 'LTIM',
+  WELSPUNIND: 'WELSPUNLIV',
+  IBULHSGFIN: 'SAMMAANCAP',
+};
+
 function parseNum(v: unknown, fallback = 0): number {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string') {
@@ -180,19 +191,53 @@ function parseNum(v: unknown, fallback = 0): number {
   return fallback;
 }
 
-async function fetchJsonDirect<T>(url: string, timeoutMs = 6500): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timer);
+async function fetchJsonDirect<T>(url: string, timeoutMs = 9000, retries = 1): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      // Simple GET with no custom headers skips CORS OPTIONS preflight -> twice as fast & works behind strict proxies
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as T;
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 220 * (attempt + 1)));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastError instanceof Error ? lastError : new Error('Direct market fetch failed');
+}
+
+async function resolveMcChartTicker(short: string): Promise<string> {
+  const upper = short.toUpperCase();
+  if (MC_TICKER_ALIASES[upper]) return MC_TICKER_ALIASES[upper];
+  const cached = getCached<string>(`mc_alias:${upper}`);
+  if (cached) return cached;
+  try {
+    const results = await fetchJsonDirect<Array<{ exchange?: string; ticker?: string }>>(
+      `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/search?limit=5&query=${encodeURIComponent(
+        upper
+      )}&type=&exchange=`,
+      5500,
+      0
+    );
+    const nseMatch = (Array.isArray(results) ? results : []).find(
+      (r) => r?.exchange === 'NSE' && r?.ticker
+    );
+    if (nseMatch?.ticker) {
+      const resolved = nseMatch.ticker.toUpperCase();
+      setCached(`mc_alias:${upper}`, resolved, 3600_000);
+      return resolved;
+    }
+  } catch {
+    // Keep original ticker
+  }
+  return upper;
 }
 
 export function getIndianMarketStatus(): MarketStatus {
@@ -401,6 +446,7 @@ async function fetchMcEquityQuote(symbol: string): Promise<LiveQuote | null> {
 
   // Fast Path 2: Universal NSE Ticker lookup via MoneyControl techCharts (works for ANY of 4,000+ NSE stocks!)
   try {
+    const resolvedShort = MC_TICKER_ALIASES[short] ?? short;
     const nowSec = Math.floor(Date.now() / 1000);
     const [intraday, daily] = await Promise.all([
       fetchJsonDirect<{
@@ -413,12 +459,12 @@ async function fetchMcEquityQuote(symbol: string): Promise<LiveQuote | null> {
         v?: number[];
       }>(
         `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history?symbol=${encodeURIComponent(
-          short
-        )}&resolution=5&from=${nowSec - 86400 * 4}&to=${nowSec}&countback=40&currencyCode=INR`
+          resolvedShort
+        )}&resolution=5&from=${nowSec - 86400 * 5}&to=${nowSec}&countback=40&currencyCode=INR`
       ),
       fetchJsonDirect<{ s?: string; c?: number[]; h?: number[]; l?: number[]; v?: number[] }>(
         `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history?symbol=${encodeURIComponent(
-          short
+          resolvedShort
         )}&resolution=1D&from=${nowSec - 86400 * 14}&to=${nowSec}&countback=5&currencyCode=INR`
       ).catch(() => null),
     ]);
@@ -570,11 +616,11 @@ export async function staticFetchLiveQuotes(symbols: string[]): Promise<LiveQuot
   const key = `static:quotes:${missing.join(',')}`;
   const fetched = await dedupe(key, async () => {
     const out: LiveQuote[] = [];
-    // Parallel batches of 8 directly against priceapi.moneycontrol.com (~120ms each!)
-    const batchSize = 8;
+    // Parallel batches of 5 directly against priceapi.moneycontrol.com so browser HTTP pools never stall
+    const batchSize = 5;
     for (let i = 0; i < missing.length; i += batchSize) {
       const slice = missing.slice(i, i + batchSize);
-      const settled = await Promise.all(slice.map((sym) => fetchMcEquityQuote(sym)));
+      const settled = await Promise.all(slice.map((sym) => fetchMcEquityQuote(sym).catch(() => null)));
       for (const q of settled) {
         if (q) out.push(q);
       }
@@ -668,37 +714,76 @@ export async function staticFetchStockChart(
 
   return dedupe(key, async () => {
     const isIndex = symbol.startsWith('^');
-    const short = symbol.replace(/\.(NS|BO)$/i, '').toUpperCase();
+    const rawShort = symbol.replace(/\.(NS|BO)$/i, '').toUpperCase();
+    const short = isIndex ? rawShort : MC_TICKER_ALIASES[rawShort] ?? rawShort;
     const { resolution, lookbackSec, countback } = mapRangeToMoneyControl(range, interval);
     const nowSec = Math.floor(Date.now() / 1000);
     const fromSec = nowSec - lookbackSec;
 
     const indexMeta = MC_INDICES.find((i) => i.symbol === symbol);
-    const historyUrl = isIndex
-      ? `https://priceapi.moneycontrol.com/techCharts/indianMarket/index/history?symbol=${encodeURIComponent(
-          indexMeta?.mcId ?? 'in;NSX'
-        )}&resolution=${encodeURIComponent(
-          resolution
-        )}&from=${fromSec}&to=${nowSec}&countback=${countback}&currencyCode=INR`
-      : `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history?symbol=${encodeURIComponent(
-          short
-        )}&resolution=${encodeURIComponent(
-          resolution
-        )}&from=${fromSec}&to=${nowSec}&countback=${countback}&currencyCode=INR`;
+    const buildHistoryUrl = (sym: string, res: string, lbSec = lookbackSec) =>
+      isIndex
+        ? `https://priceapi.moneycontrol.com/techCharts/indianMarket/index/history?symbol=${encodeURIComponent(
+            indexMeta?.mcId ?? 'in;NSX'
+          )}&resolution=${encodeURIComponent(
+            res
+          )}&from=${nowSec - lbSec}&to=${nowSec}&countback=${countback}&currencyCode=INR`
+        : `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history?symbol=${encodeURIComponent(
+            sym
+          )}&resolution=${encodeURIComponent(
+            res
+          )}&from=${nowSec - lbSec}&to=${nowSec}&countback=${countback}&currencyCode=INR`;
+
+    type McHistoryPayload = {
+      s?: string;
+      t?: number[];
+      o?: number[];
+      h?: number[];
+      l?: number[];
+      c?: number[];
+      v?: number[];
+    };
+
+    const fetchMcHistoryWithFallback = async (): Promise<McHistoryPayload | null> => {
+      try {
+        let targetShort = short;
+        let data = await fetchJsonDirect<McHistoryPayload>(buildHistoryUrl(targetShort, resolution));
+        if (data?.s === 'ok' && Array.isArray(data.t) && data.t.length > 0) return data;
+
+        // If renamed/demerged ticker (e.g. ZOMATO->ETERNAL, TATAMOTORS->TMPV), resolve live symbol
+        if (!isIndex) {
+          const resolved = await resolveMcChartTicker(rawShort);
+          if (resolved !== targetShort) {
+            targetShort = resolved;
+            data = await fetchJsonDirect<McHistoryPayload>(buildHistoryUrl(targetShort, resolution));
+            if (data?.s === 'ok' && Array.isArray(data.t) && data.t.length > 0) return data;
+          }
+        }
+
+        // Resolution fallback for less liquid symbols or holiday gaps
+        const fallbackRes = resolution === '1' ? '5' : resolution === '5' ? '15' : '1D';
+        const widerLb = Math.max(lookbackSec, 86400 * 45);
+        const retryUrl = buildHistoryUrl(targetShort, fallbackRes, widerLb).replace(
+          `countback=${countback}`,
+          `countback=${Math.max(countback, 90)}`
+        );
+        const retryData = await fetchJsonDirect<McHistoryPayload>(retryUrl).catch(() => null);
+        if (retryData?.s === 'ok' && Array.isArray(retryData.t) && retryData.t.length > 0) {
+          return retryData;
+        }
+        return data;
+      } catch {
+        return null;
+      }
+    };
 
     const [rawHistory, liveQuote] = await Promise.all([
-      fetchJsonDirect<{
-        s?: string;
-        t?: number[];
-        o?: number[];
-        h?: number[];
-        l?: number[];
-        c?: number[];
-        v?: number[];
-      }>(historyUrl),
+      fetchMcHistoryWithFallback(),
       isIndex
-        ? staticFetchMarketIndices().then((r) => r.indices.find((i) => i.symbol === symbol) ?? null)
-        : fetchMcEquityQuote(symbol),
+        ? staticFetchMarketIndices()
+            .then((r) => r.indices.find((i) => i.symbol === symbol) ?? null)
+            .catch(() => null)
+        : fetchMcEquityQuote(symbol).catch(() => null),
     ]);
 
     const timestamps = rawHistory?.t ?? [];
@@ -741,15 +826,28 @@ export async function staticFetchStockChart(
     }
     candles.sort((a, b) => a.time - b.time);
 
-    // Sync rightmost live candle with exact latest live LTP if available
+    // Sync rightmost live candle with exact latest live LTP & current IST minute if available
     if (liveQuote && candles.length > 0 && range === '1d') {
       const last = candles[candles.length - 1];
-      candles[candles.length - 1] = {
-        ...last,
-        close: liveQuote.price,
-        high: Math.max(last.high, liveQuote.price),
-        low: Math.min(last.low, liveQuote.price),
-      };
+      const liveMinuteTime =
+        liveQuote.marketTime > 0 ? Math.floor(liveQuote.marketTime / 60) * 60 : last.time;
+      if (liveMinuteTime > last.time && liveMinuteTime - last.time <= 6 * 3600) {
+        candles.push({
+          time: liveMinuteTime,
+          open: last.close,
+          high: Math.max(last.close, liveQuote.price),
+          low: Math.min(last.close, liveQuote.price),
+          close: liveQuote.price,
+          volume: 0,
+        });
+      } else {
+        candles[candles.length - 1] = {
+          ...last,
+          close: liveQuote.price,
+          high: Math.max(last.high, liveQuote.price),
+          low: Math.min(last.low, liveQuote.price),
+        };
+      }
     }
 
     const lastCandle = candles[candles.length - 1];

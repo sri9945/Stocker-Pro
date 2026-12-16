@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownRight, ArrowUpRight, ExternalLink, RefreshCw } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, ExternalLink, RefreshCw, Star } from 'lucide-react';
 import type {
   LiveQuote,
   NewsArticle,
@@ -18,6 +18,8 @@ interface ExploreViewProps {
   loading: boolean;
   onRefresh: () => void;
   onSelectStock: (symbol: string, side?: OrderSide) => void;
+  activeWatchlistSymbols?: string[];
+  onToggleWatchlistSymbol?: (symbol: string) => Promise<void>;
 }
 
 type ScreenerFilter = 'ALL' | 'NEAR_52W_HIGH' | 'VALUE_DIP' | 'UNDER_1000' | 'HIGH_VOL';
@@ -32,10 +34,13 @@ export function ExploreView({
   loading,
   onRefresh,
   onSelectStock,
+  activeWatchlistSymbols = [],
+  onToggleWatchlistSymbol,
 }: ExploreViewProps) {
   const [tab, setTab] = useState<'gainers' | 'losers' | 'active' | 'screener'>('gainers');
   const [selectedSector, setSelectedSector] = useState<string>('ALL');
   const [screenerPreset, setScreenerPreset] = useState<ScreenerFilter>('ALL');
+  const watchlistSet = useMemo(() => new Set(activeWatchlistSymbols), [activeWatchlistSymbols]);
 
   const rows = useMemo(() => {
     if (tab === 'gainers') return gainers;
@@ -299,6 +304,26 @@ export function ExploreView({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1.5">
+                            {onToggleWatchlistSymbol && (
+                              <button
+                                type="button"
+                                onClick={() => onToggleWatchlistSymbol(stock.symbol)}
+                                title={
+                                  watchlistSet.has(stock.symbol)
+                                    ? 'Remove from watchlist'
+                                    : 'Add to watchlist'
+                                }
+                                className="p-1.5 rounded hover:bg-white/[0.06] text-[#8B84A3] hover:text-[#F3F2F8] transition-colors cursor-pointer"
+                              >
+                                <Star
+                                  className={`w-3.5 h-3.5 ${
+                                    watchlistSet.has(stock.symbol)
+                                      ? 'fill-[#00D09C] text-[#00D09C]'
+                                      : ''
+                                  }`}
+                                />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onSelectStock(stock.symbol, 'BUY')}

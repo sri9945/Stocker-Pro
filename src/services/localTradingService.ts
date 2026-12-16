@@ -79,10 +79,34 @@ export function clearLocalTraderState(): void {
   }
 }
 
-export function createLocalTraderState(displayName: string): LocalTraderState {
+export function createLocalTraderState(
+  displayName: string,
+  initialWatchlists?: WatchlistDoc[]
+): LocalTraderState {
   const cleanName = displayName.trim().slice(0, 60) || 'StockerPro Trader';
   const uid = `local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const ts = nowStamp();
+
+  const seedWatchlists =
+    initialWatchlists && initialWatchlists.length > 0
+      ? initialWatchlists.map((wl, idx) => ({
+          id: wl.id,
+          userId: uid,
+          name: wl.name,
+          symbols: [...wl.symbols],
+          sortOrder: idx,
+          createdAt: ts,
+          updatedAt: ts,
+        }))
+      : DEFAULT_WATCHLISTS.map((wl) => ({
+          id: wl.id,
+          userId: uid,
+          name: wl.name,
+          symbols: [...wl.symbols],
+          sortOrder: wl.sortOrder,
+          createdAt: ts,
+          updatedAt: ts,
+        }));
 
   const state: LocalTraderState = {
     account: {
@@ -102,15 +126,7 @@ export function createLocalTraderState(displayName: string): LocalTraderState {
     },
     holdings: [],
     orders: [],
-    watchlists: DEFAULT_WATCHLISTS.map((wl) => ({
-      id: wl.id,
-      userId: uid,
-      name: wl.name,
-      symbols: [...wl.symbols],
-      sortOrder: wl.sortOrder,
-      createdAt: ts,
-      updatedAt: ts,
-    })),
+    watchlists: seedWatchlists,
     alerts: [],
   };
 

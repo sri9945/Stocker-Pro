@@ -95,10 +95,10 @@ import { TerminalDetailPanels, type DetailTabId } from './components/TerminalDet
 import { getSentimentTone } from './components/MarketSentiment';
 import { HomeView } from './components/HomeView';
 import { ExploreView } from './components/ExploreView';
-import { PortfolioView } from './components/PortfolioView';
-import { LeaderboardView, OrdersView } from './components/OrdersAndLeaderboardViews';
+import { PortfolioView, type PortfolioLedgerTab } from './components/PortfolioView';
+import { OrdersView } from './components/OrdersAndLeaderboardViews';
 
-type ActiveTab = 'home' | 'terminal' | 'explore' | 'portfolio' | 'orders' | 'leaderboard';
+type ActiveTab = 'home' | 'terminal' | 'explore' | 'portfolio' | 'orders';
 
 interface ToastItem {
   id: number;
@@ -107,14 +107,39 @@ interface ToastItem {
 }
 
 const EMPTY_CANDLES: CandlePoint[] = [];
+const GUEST_WATCHLISTS_STORAGE_KEY = 'stockerpro_guest_watchlists_v1';
 
 const GUEST_WATCHLISTS: WatchlistDoc[] = DEFAULT_WATCHLISTS.map((wl) => ({
   id: wl.id,
   userId: 'guest',
   name: wl.name,
-  symbols: wl.symbols,
+  symbols: [...wl.symbols],
   sortOrder: wl.sortOrder,
 }));
+
+function loadGuestWatchlists(): WatchlistDoc[] {
+  if (typeof window === 'undefined') return GUEST_WATCHLISTS;
+  try {
+    const raw = window.localStorage.getItem(GUEST_WATCHLISTS_STORAGE_KEY);
+    if (!raw) return GUEST_WATCHLISTS;
+    const parsed = JSON.parse(raw) as WatchlistDoc[];
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.id && Array.isArray(parsed[0]?.symbols)) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return GUEST_WATCHLISTS;
+}
+
+function saveGuestWatchlists(lists: WatchlistDoc[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(GUEST_WATCHLISTS_STORAGE_KEY, JSON.stringify(lists));
+  } catch {
+    // Ignore quota errors
+  }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
@@ -139,12 +164,14 @@ export default function App() {
   const [orders, setOrders] = useState<OrderDoc[]>(() => localState?.orders ?? []);
   const [alerts, setAlerts] = useState<PriceAlertDoc[]>(() => localState?.alerts ?? []);
   const [watchlists, setWatchlists] = useState<WatchlistDoc[]>(
-    () => localState?.watchlists ?? GUEST_WATCHLISTS
+    () => localState?.watchlists ?? loadGuestWatchlists()
   );
   const [activeWatchlistId, setActiveWatchlistId] = useState<string>(
-    () => localState?.watchlists?.[0]?.id ?? GUEST_WATCHLISTS[0].id
+    () => (localState?.watchlists ?? loadGuestWatchlists())[0]?.id ?? GUEST_WATCHLISTS[0].id
   );
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntryDoc[]>([]);
+  const [requestedPortfolioTab, setRequestedPortfolioTab] =
+    useState<PortfolioLedgerTab | null>(null);
 
   const isLocalMode = !user && Boolean(localState);
   const isSignedIn = Boolean(user || localState);
@@ -163,12 +190,15 @@ export default function App() {
         next.watchlists.some((w) => w.id === prev) ? prev : next.watchlists[0]?.id ?? prev
       );
     } else {
+      const guestLists = loadGuestWatchlists();
       setAccount(null);
       setHoldings([]);
       setOrders([]);
       setAlerts([]);
-      setWatchlists(GUEST_WATCHLISTS);
-      setActiveWatchlistId(GUEST_WATCHLISTS[0].id);
+      setWatchlists(guestLists);
+      setActiveWatchlistId((prev) =>
+        guestLists.some((w) => w.id === prev) ? prev : guestLists[0]?.id ?? GUEST_WATCHLISTS[0].id
+      );
       setLeaderboard([]);
     }
   }, []);
@@ -195,6 +225,8 @@ export default function App() {
   });
   const [chartData, setChartData] = useState<StockChartResponse | null>(null);
   const [chartLoading, setChartLoading] = useState(true);
+  const [chartError, setChartError] = useState<string | null>(null);
+  const [chartRetryNonce, setChartRetryNonce] = useState(0);
   const [fundamentals, setFundamentals] = useState<StockFundamentals | null>(null);
   const [fundamentalsLoading, setFundamentalsLoading] = useState(false);
 
@@ -594,10 +626,12 @@ export default function App() {
       chartRange.interval
     );
     let firstLoad = !cachedChart;
+    setChartError(null);
     if (cachedChart) {
       setChartData(cachedChart);
       setChartLoading(false);
     } else {
+      setChartData(null);
       setChartLoading(true);
     }
 
@@ -611,6 +645,7 @@ export default function App() {
           chartRange.interval
         );
         if (!active) return;
+        setChartError(null);
         setChartData(data);
         realQuotesRef.current[data.quote.symbol] = data.quote;
         setQuotesMap((prev) => ({
@@ -622,10 +657,9 @@ export default function App() {
         }));
       } catch (err) {
         if (active && firstLoad) {
-          pushToast(
-            err instanceof Error ? err.message : 'Unable to load chart.',
-            'error'
-          );
+          const msg = err instanceof Error ? err.message : 'Unable to load chart.';
+          setChartError(msg);
+          pushToast(msg, 'error');
         }
       } finally {
         busy = false;
@@ -645,7 +679,7 @@ export default function App() {
       active = false;
       clearInterval(timer);
     };
-  }, [selectedSymbol, chartRange, pushToast]);
+  }, [selectedSymbol, chartRange, chartRetryNonce, pushToast]);
 
   // 6. Explore Movers & Live News
   const refreshMoversAndNews = useCallback(async () => {
@@ -909,7 +943,8 @@ export default function App() {
   const handleStartLocalAccount = useCallback(
     (nameOverride?: string) => {
       const existing = loadLocalTraderState();
-      const next = existing ?? createLocalTraderState(nameOverride ?? localTraderName);
+      const next =
+        existing ?? createLocalTraderState(nameOverride ?? localTraderName, loadGuestWatchlists());
       applyLocalState(next);
       setSignInModalOpen(false);
       pushToast(
@@ -1001,10 +1036,14 @@ export default function App() {
       pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} added to ${activeWatchlist.name}.`, 'success');
       return;
     }
-    setWatchlists((prev) =>
-      prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
-    );
-    pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} pinned to ${activeWatchlist.name}.`, 'info');
+    setWatchlists((prev) => {
+      const updated = prev.map((w) =>
+        w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w
+      );
+      saveGuestWatchlists(updated);
+      return updated;
+    });
+    pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} pinned to ${activeWatchlist.name}.`, 'success');
   };
 
   const handleRemoveSymbolFromWatchlist = async (symbol: string) => {
@@ -1018,24 +1057,56 @@ export default function App() {
       applyLocalState(localUpdateWatchlistSymbols(localStateRef.current, activeWatchlist.id, nextSymbols));
       return;
     }
-    setWatchlists((prev) =>
-      prev.map((w) => (w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w))
-    );
+    setWatchlists((prev) => {
+      const updated = prev.map((w) =>
+        w.id === activeWatchlist.id ? { ...w, symbols: nextSymbols } : w
+      );
+      saveGuestWatchlists(updated);
+      return updated;
+    });
+    pushToast(`${symbol.replace(/\.(NS|BO)$/, '')} removed from ${activeWatchlist.name}.`, 'info');
+  };
+
+  const handleToggleWatchlistSymbol = async (symbol: string) => {
+    if (!activeWatchlist) return;
+    if (activeWatchlist.symbols.includes(symbol)) {
+      await handleRemoveSymbolFromWatchlist(symbol);
+    } else {
+      await handleAddSymbolToWatchlist(symbol);
+    }
   };
 
   const handleCreateWatchlist = async (name: string) => {
+    const clean = name.trim().slice(0, 40);
+    if (!clean) return;
     if (user) {
-      const newId = await createWatchlist(user.uid, name, watchlists.length);
+      const newId = await createWatchlist(user.uid, clean, watchlists.length);
       setActiveWatchlistId(newId);
-      pushToast(`Created watchlist "${name}".`, 'success');
+      pushToast(`Created watchlist "${clean}".`, 'success');
       return;
     }
     if (localStateRef.current) {
-      const { nextState, newId } = localCreateWatchlist(localStateRef.current, name);
+      const { nextState, newId } = localCreateWatchlist(localStateRef.current, clean);
       applyLocalState(nextState);
       setActiveWatchlistId(newId);
-      pushToast(`Created watchlist "${name}".`, 'success');
+      pushToast(`Created watchlist "${clean}".`, 'success');
+      return;
     }
+    const newId = `wl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const newList: WatchlistDoc = {
+      id: newId,
+      userId: 'guest',
+      name: clean,
+      symbols: [],
+      sortOrder: watchlists.length,
+    };
+    setWatchlists((prev) => {
+      const updated = [...prev, newList];
+      saveGuestWatchlists(updated);
+      return updated;
+    });
+    setActiveWatchlistId(newId);
+    pushToast(`Created watchlist "${clean}".`, 'success');
   };
 
   const handleDeleteWatchlist = async (id: string) => {
@@ -1048,7 +1119,16 @@ export default function App() {
     if (localStateRef.current) {
       applyLocalState(localRemoveWatchlist(localStateRef.current, id));
       pushToast('Watchlist deleted.', 'info');
+      return;
     }
+    setWatchlists((prev) => {
+      const updated = prev.filter((w) => w.id !== id);
+      if (updated.length === 0) return prev;
+      saveGuestWatchlists(updated);
+      setActiveWatchlistId((curr) => (curr === id ? updated[0].id : curr));
+      return updated;
+    });
+    pushToast('Watchlist deleted.', 'info');
   };
 
   // Order Submission Handler
@@ -1160,7 +1240,7 @@ export default function App() {
             </span>
           </button>
 
-          {/* Zone 2: Clean Single-Line Navigation Links */}
+          {/* Zone 2: Clean 5-Link Single-Line Navigation */}
           <nav className="hidden md:flex items-center gap-6 text-[13px] font-medium h-full">
             {(
               [
@@ -1172,7 +1252,6 @@ export default function App() {
                   id: 'orders',
                   label: pendingCount > 0 ? `Orders (${pendingCount})` : 'Orders',
                 },
-                { id: 'leaderboard', label: 'Ranks' },
               ] as Array<{ id: ActiveTab; label: string }>
             ).map((navItem) => {
               const isActive = activeTab === navItem.id;
@@ -1255,6 +1334,17 @@ export default function App() {
                         </span>
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        setRequestedPortfolioTab('leaderboard');
+                        setActiveTab('portfolio');
+                      }}
+                      className="w-full mt-3 py-2 rounded-md bg-[#1B172B] hover:bg-[#241F3A] border border-[#2D2647] text-[#C8C3DA] hover:text-white text-xs font-medium cursor-pointer"
+                    >
+                      Trader Leaderboard
+                    </button>
                     {isLocalMode && (
                       <button
                         type="button"
@@ -1262,7 +1352,7 @@ export default function App() {
                           setProfileOpen(false);
                           void handleGoogleSignIn();
                         }}
-                        className="w-full mt-3 py-2 rounded-md bg-[#8B6CF6]/18 hover:bg-[#8B6CF6]/28 text-[#DDD6FE] text-xs font-medium cursor-pointer"
+                        className="w-full mt-2 py-2 rounded-md bg-[#8B6CF6]/18 hover:bg-[#8B6CF6]/28 text-[#DDD6FE] text-xs font-medium cursor-pointer"
                       >
                         Switch to Google Cloud Sync
                       </button>
@@ -1292,7 +1382,6 @@ export default function App() {
             { id: 'explore', label: 'Explore' },
             { id: 'portfolio', label: 'Portfolio' },
             { id: 'orders', label: 'Orders' },
-            { id: 'leaderboard', label: 'Ranks' },
           ] as Array<{ id: ActiveTab; label: string }>
         ).map((item) => (
           <button
@@ -1405,6 +1494,11 @@ export default function App() {
             moversLoading={moversLoading}
             quotesMap={quotesMap}
             watchlists={watchlists}
+            activeWatchlistId={activeWatchlistId}
+            onSelectWatchlist={setActiveWatchlistId}
+            onCreateWatchlist={handleCreateWatchlist}
+            onDeleteWatchlist={handleDeleteWatchlist}
+            onToggleWatchlistSymbol={handleToggleWatchlistSymbol}
             holdings={holdings}
             account={account}
             liveNetWorth={liveNetWorth}
@@ -1457,14 +1551,22 @@ export default function App() {
                           : handleAddSymbolToWatchlist(selectedSymbol)
                       }
                       title={
-                        isInActiveWatchlist ? 'Remove from watchlist' : 'Pin to watchlist'
+                        isInActiveWatchlist
+                          ? `Remove from ${activeWatchlist?.name ?? 'Watchlist'}`
+                          : `Pin to ${activeWatchlist?.name ?? 'Watchlist'}`
                       }
-                      className="p-1 rounded text-[#8B84A3] hover:text-[#F3F2F8] hover:bg-white/[0.05] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#181427] hover:bg-[#221D36] border border-[#2B2544] text-[11px] text-[#C8C3DA] hover:text-[#F3F2F8] transition-colors cursor-pointer"
                     >
                       {isInActiveWatchlist ? (
-                        <Star className="w-3.5 h-3.5 fill-[#00D09C] text-[#00D09C]" />
+                        <>
+                          <Star className="w-3 h-3 fill-[#00D09C] text-[#00D09C]" />
+                          <span className="text-[#00D09C]">{activeWatchlist?.name ?? 'Pinned'}</span>
+                        </>
                       ) : (
-                        <Plus className="w-3.5 h-3.5" />
+                        <>
+                          <Plus className="w-3 h-3" />
+                          <span>{activeWatchlist?.name ?? 'Watchlist'}</span>
+                        </>
                       )}
                     </button>
                   </div>
@@ -1515,6 +1617,8 @@ export default function App() {
                 interval={chartRange.interval}
                 onRangeChange={(range, interval) => setChartRange({ range, interval })}
                 isLoading={chartLoading}
+                errorMessage={chartError}
+                onRetry={() => setChartRetryNonce((n) => n + 1)}
                 positive={activePositive}
                 livePrice={activeQuote?.price ?? null}
                 previousClose={activeQuote?.previousClose ?? null}
@@ -1523,7 +1627,7 @@ export default function App() {
                 activeAlerts={activeStockAlerts}
               />
 
-              {/* Lower Terminal Tabs: Overview, Fundamentals, Depth, Market Sentiment, Alerts, News */}
+              {/* Lower Terminal Tabs: Overview, Market Depth, Fundamentals, Sentiment, Alerts, News */}
               <TerminalDetailPanels
                 quote={activeQuote}
                 technicals={chartData?.technicals ?? null}
@@ -1606,6 +1710,8 @@ export default function App() {
             loading={moversLoading}
             onRefresh={refreshMoversAndNews}
             onSelectStock={handleSelectStock}
+            activeWatchlistSymbols={activeWatchlist?.symbols ?? []}
+            onToggleWatchlistSymbol={handleToggleWatchlistSymbol}
           />
         )}
 
@@ -1615,6 +1721,10 @@ export default function App() {
             holdings={holdings}
             orders={orders}
             quotesMap={quotesMap}
+            leaderboardEntries={leaderboard}
+            currentUid={activeUid ?? undefined}
+            requestedLedgerTab={requestedPortfolioTab}
+            onRequestedLedgerTabHandled={() => setRequestedPortfolioTab(null)}
             isAuthenticated={isSignedIn}
             onSignIn={handleOpenSignIn}
             onSelectStock={handleSelectStock}
@@ -1670,15 +1780,6 @@ export default function App() {
               );
             }}
             onSelectStock={(sym) => handleSelectStock(sym)}
-          />
-        )}
-
-        {activeTab === 'leaderboard' && (
-          <LeaderboardView
-            entries={leaderboard}
-            currentUid={activeUid ?? undefined}
-            isAuthenticated={isSignedIn}
-            onSignIn={handleOpenSignIn}
           />
         )}
       </main>

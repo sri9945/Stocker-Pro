@@ -127,13 +127,19 @@ async function fetchBackendJson<T>(path: string, signal?: AbortSignal): Promise<
 }
 
 async function withStaticFallback<T>(backendCall: () => Promise<T>, fallbackCall: () => Promise<T>): Promise<T> {
+  if (staticHostDetected) {
+    return fallbackCall();
+  }
   try {
     return await backendCall();
   } catch (err) {
-    if (err instanceof StaticHostUnavailableError || staticHostDetected) {
-      return fallbackCall();
+    // Respect user-initiated search abort
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
     }
-    throw err;
+    // On static hosts without /api/* or if backend /api/* fails (network "Failed to fetch", 502, 504, etc.),
+    // immediately fall back to direct client-side MoneyControl CORS feed!
+    return fallbackCall();
   }
 }
 

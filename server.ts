@@ -478,6 +478,23 @@ async function fetchYahooSparkServerBatch(symbols: string[]): Promise<LiveQuote[
   return quotes;
 }
 
+const SERVER_TICKER_ALIASES: Record<string, string> = {
+  ZOMATO: 'ETERNAL',
+  TATAMOTORS: 'TMPV',
+  'MCDOWELL-N': 'UNITDSPR',
+  HDFC: 'HDFCBANK',
+  LTI: 'LTIM',
+  MINDTREE: 'LTIM',
+};
+
+function resolveAliasSymbol(symbol: string): string {
+  if (symbol.startsWith('^')) return symbol;
+  const rawShort = toShortSymbol(symbol);
+  const mapped = SERVER_TICKER_ALIASES[rawShort];
+  if (!mapped) return symbol;
+  return `${mapped}.${symbol.endsWith('.BO') ? 'BO' : 'NS'}`;
+}
+
 async function fetchQuotesBatch(symbols: string[]): Promise<LiveQuote[]> {
   const unique = Array.from(new Set(symbols)).slice(0, 50);
   const bySymbol = new Map<string, LiveQuote>();
@@ -490,24 +507,54 @@ async function fetchQuotesBatch(symbols: string[]): Promise<LiveQuote[]> {
   }
 
   if (missing.length > 0) {
+    const aliasToRequested = new Map<string, string[]>();
+    const fetchTargets: string[] = [];
+    for (const sym of missing) {
+      const target = resolveAliasSymbol(sym);
+      const list = aliasToRequested.get(target) ?? [];
+      list.push(sym);
+      aliasToRequested.set(target, list);
+      if (!fetchTargets.includes(target)) fetchTargets.push(target);
+    }
+
     const chunks: string[][] = [];
-    for (let i = 0; i < missing.length; i += 20) {
-      chunks.push(missing.slice(i, i + 20));
+    for (let i = 0; i < fetchTargets.length; i += 20) {
+      chunks.push(fetchTargets.slice(i, i + 20));
     }
     const batchResults = await Promise.all(
       chunks.map((chunk) => fetchYahooSparkServerBatch(chunk).catch(() => []))
     );
     for (const list of batchResults) {
-      for (const q of list) bySymbol.set(q.symbol, q);
+      for (const q of list) {
+        const originals = aliasToRequested.get(q.symbol) ?? [q.symbol];
+        for (const orig of originals) {
+          const normalized = orig === q.symbol ? q : { ...q, symbol: orig };
+          setCached(`quote:${orig}`, normalized, 900);
+          bySymbol.set(orig, normalized);
+        }
+      }
     }
 
-    // Fallback to individual chart lookup only for any symbol omitted by spark
+    // Fallback to individual Yahoo chart lookup or MoneyControl for any missing symbol
     const stillMissing = missing.filter((sym) => !bySymbol.has(sym)).slice(0, 10);
     if (stillMissing.length > 0) {
-      const fallback = await Promise.all(stillMissing.map((sym) => fetchSingleQuote(sym)));
-      for (const q of fallback) {
-        if (q) bySymbol.set(q.symbol, q);
-      }
+      await Promise.all(
+        stillMissing.map(async (sym) => {
+          const target = resolveAliasSymbol(sym);
+          const single = await fetchSingleQuote(target);
+          if (single) {
+            const normalized = sym === single.symbol ? single : { ...single, symbol: sym };
+            setCached(`quote:${sym}`, normalized, 1500);
+            bySymbol.set(sym, normalized);
+            return;
+          }
+          const mc = await fetchMoneyControlChartFallback(sym, '1d', '5m').catch(() => null);
+          if (mc?.quote) {
+            setCached(`quote:${sym}`, mc.quote, 1500);
+            bySymbol.set(sym, mc.quote);
+          }
+        })
+      );
     }
   }
 
@@ -626,45 +673,220 @@ app.get('/api/market/quotes', async (req, res) => {
   }
 });
 
+
+const MC_INDEX_IDS: Record<string, { mcId: string; shortSymbol: string; name: string }> = {
+  '^NSEI': { mcId: 'in;NSX', shortSymbol: 'NIFTY 50', name: 'NIFTY 50' },
+  '^BSESN': { mcId: 'in;SEN', shortSymbol: 'SENSEX', name: 'BSE SENSEX' },
+  '^NSEBANK': { mcId: 'in;nbx', shortSymbol: 'BANK NIFTY', name: 'NIFTY BANK' },
+  '^CNXIT': { mcId: 'in;cnit', shortSymbol: 'NIFTY IT', name: 'NIFTY IT' },
+  '^CRSMID': { mcId: 'in;ccx', shortSymbol: 'MIDCAP 100', name: 'NIFTY MIDCAP 100' },
+};
+
+async function fetchMoneyControlChartFallback(symbol: string, range: string, interval: string) {
+  const isIndex = symbol.startsWith('^');
+  const rawShort = toShortSymbol(symbol);
+  const mcShort = SERVER_TICKER_ALIASES[rawShort] ?? rawShort;
+  const resMap: Record<string, string> = {
+    '1m': '1',
+    '2m': '1',
+    '5m': '5',
+    '15m': '15',
+    '30m': '30',
+    '60m': '60',
+    '1d': '1D',
+    '1wk': '1W',
+    '1mo': '1M',
+  };
+  let resolution = resMap[interval] || '5';
+  let lookbackSec = 86400 * 5;
+  let countback = 90;
+  if (range === '5d' || range === '1w') {
+    lookbackSec = 86400 * 9;
+    countback = 200;
+  } else if (range === '1mo') {
+    lookbackSec = 86400 * 35;
+    countback = 160;
+  } else if (range === '3mo') {
+    lookbackSec = 86400 * 100;
+    countback = 90;
+  } else if (range === '6mo') {
+    lookbackSec = 86400 * 190;
+    countback = 135;
+  } else if (range === 'ytd' || range === '1y') {
+    lookbackSec = 86400 * 370;
+    countback = 260;
+  } else if (range === '3y') {
+    lookbackSec = 86400 * 365 * 3;
+    resolution = resolution === '1' || resolution === '5' || resolution === '15' ? '1D' : resolution;
+    countback = 200;
+  } else if (range === '5y' || range === 'max') {
+    lookbackSec = 86400 * 365 * (range === 'max' ? 12 : 5);
+    if (!['1D', '1W', '1M'].includes(resolution)) resolution = range === 'max' ? '1M' : '1W';
+    countback = 220;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const idxMeta = MC_INDEX_IDS[symbol];
+  const makeUrl = (res: string, lb: number) =>
+    isIndex
+      ? `https://priceapi.moneycontrol.com/techCharts/indianMarket/index/history?symbol=${encodeURIComponent(
+          idxMeta?.mcId ?? 'in;NSX'
+        )}&resolution=${encodeURIComponent(res)}&from=${nowSec - lb}&to=${nowSec}&countback=${countback}&currencyCode=INR`
+      : `https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history?symbol=${encodeURIComponent(
+          mcShort
+        )}&resolution=${encodeURIComponent(res)}&from=${nowSec - lb}&to=${nowSec}&countback=${countback}&currencyCode=INR`;
+
+  let mcJson: any = await fetch(makeUrl(resolution, lookbackSec)).then((r) => r.json()).catch(() => null);
+  if (mcJson?.s !== 'ok' || !Array.isArray(mcJson?.t) || mcJson.t.length === 0) {
+    mcJson = await fetch(makeUrl('1D', Math.max(lookbackSec, 86400 * 60)))
+      .then((r) => r.json())
+      .catch(() => null);
+  }
+  if (mcJson?.s !== 'ok' || !Array.isArray(mcJson?.t) || mcJson.t.length === 0) {
+    return null;
+  }
+
+  const candles: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }> = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < mcJson.t.length; i++) {
+    const t = mcJson.t[i];
+    const o = mcJson.o?.[i];
+    const h = mcJson.h?.[i];
+    const l = mcJson.l?.[i];
+    const c = mcJson.c?.[i];
+    const v = mcJson.v?.[i] ?? 0;
+    if (
+      typeof t === 'number' &&
+      !seen.has(t) &&
+      typeof o === 'number' &&
+      typeof h === 'number' &&
+      typeof l === 'number' &&
+      typeof c === 'number' &&
+      Number.isFinite(o) &&
+      Number.isFinite(h) &&
+      Number.isFinite(l) &&
+      Number.isFinite(c)
+    ) {
+      seen.add(t);
+      candles.push({
+        time: t,
+        open: Number(o.toFixed(2)),
+        high: Number(h.toFixed(2)),
+        low: Number(l.toFixed(2)),
+        close: Number(c.toFixed(2)),
+        volume: Math.round(Number(v || 0)),
+      });
+    }
+  }
+  candles.sort((a, b) => a.time - b.time);
+  if (candles.length === 0) return null;
+
+  const closeArr = candles.map((c) => c.close);
+  const price = candles[candles.length - 1].close;
+  const previousClose = candles[0].open || price;
+  const change = Number((price - previousClose).toFixed(2));
+  const changePercent = previousClose > 0 ? Number(((change / previousClose) * 100).toFixed(2)) : 0;
+  const rsi14 = computeRSI(closeArr, 14);
+  const sma20 = computeSMA(closeArr, 20);
+  const ema50 = computeEMA(closeArr, 50);
+
+  let pvSum = 0;
+  let vSum = 0;
+  for (const c of candles) {
+    pvSum += ((c.high + c.low + c.close) / 3) * c.volume;
+    vSum += c.volume;
+  }
+  const vwap = vSum > 0 ? Number((pvSum / vSum).toFixed(2)) : null;
+
+  const quote: LiveQuote = {
+    symbol,
+    shortSymbol: idxMeta?.shortSymbol ?? rawShort,
+    name: idxMeta?.name ?? rawShort,
+    exchange: parseExchange(symbol),
+    sector: SECTOR_MAP[symbol] || 'Indian Equity',
+    price: Number(price.toFixed(2)),
+    previousClose: Number(previousClose.toFixed(2)),
+    change,
+    changePercent,
+    open: candles[0].open,
+    dayHigh: Number(Math.max(...candles.slice(-40).map((c) => c.high)).toFixed(2)),
+    dayLow: Number(Math.min(...candles.slice(-40).map((c) => c.low)).toFixed(2)),
+    volume: candles.slice(-40).reduce((s, c) => s + c.volume, 0),
+    fiftyTwoWeekHigh: Number(Math.max(...candles.map((c) => c.high)).toFixed(2)),
+    fiftyTwoWeekLow: Number(Math.min(...candles.map((c) => c.low)).toFixed(2)),
+    marketTime: candles[candles.length - 1].time,
+    sparkline: closeArr.slice(-24),
+  };
+
+  return {
+    quote,
+    candles,
+    technicals: {
+      rsi14,
+      sma20,
+      ema50,
+      vwap,
+      signal:
+        rsi14 !== null
+          ? rsi14 > 65
+            ? 'Overbought'
+            : rsi14 < 35
+            ? 'Oversold'
+            : sma20 !== null && price >= sma20
+            ? 'Bullish'
+            : 'Bearish'
+          : change >= 0
+          ? 'Bullish'
+          : 'Bearish',
+    },
+    depth: buildSimulatedDepth(quote.price, quote.volume),
+    timestamp: Date.now(),
+  };
+}
+
 // 3. Real-Time OHLCV Chart + Technicals + Depth
 app.get('/api/market/chart/:symbol', async (req, res) => {
+  const symbol = String(req.params.symbol || '').trim().toUpperCase();
+  if (!SYMBOL_REGEX.test(symbol)) {
+    res.status(400).json({ error: 'Invalid stock symbol format.' });
+    return;
+  }
+
+  const rawRange = String(req.query.range || '1d');
+  const range = ALLOWED_RANGES.has(rawRange) ? rawRange : '1d';
+  const yahooRange = range === '1w' ? '5d' : range === '3y' ? '5y' : range;
+  const interval = ALLOWED_INTERVALS.has(String(req.query.interval || ''))
+    ? String(req.query.interval)
+    : range === '1d'
+    ? '1m'
+    : range === '5d' || range === '1w'
+    ? '15m'
+    : range === '1mo'
+    ? '60m'
+    : range === '5y' || range === 'max'
+    ? '1wk'
+    : '1d';
+
+  const cacheKey = `chart:${symbol}:${range}:${interval}`;
+  const cached = getCached<any>(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
+
   try {
-    const symbol = String(req.params.symbol || '').trim().toUpperCase();
-    if (!SYMBOL_REGEX.test(symbol)) {
-      res.status(400).json({ error: 'Invalid stock symbol format.' });
-      return;
-    }
-
-    const rawRange = String(req.query.range || '1d');
-    const range = ALLOWED_RANGES.has(rawRange) ? rawRange : '1d';
-    // Yahoo Finance expects '5d' for 1w and '2y'/'5y' for 3y
-    const yahooRange = range === '1w' ? '5d' : range === '3y' ? '5y' : range;
-    const interval = ALLOWED_INTERVALS.has(String(req.query.interval || ''))
-      ? String(req.query.interval)
-      : range === '1d'
-      ? '1m'
-      : range === '5d' || range === '1w'
-      ? '15m'
-      : range === '1mo'
-      ? '60m'
-      : range === '5y' || range === 'max'
-      ? '1wk'
-      : '1d';
-
-    const cacheKey = `chart:${symbol}:${range}:${interval}`;
-    const cached = getCached<any>(cacheKey);
-    if (cached) {
-      res.json(cached);
-      return;
-    }
+    const rawShort = toShortSymbol(symbol);
+    const aliasedSymbol =
+      !symbol.startsWith('^') && SERVER_TICKER_ALIASES[rawShort]
+        ? `${SERVER_TICKER_ALIASES[rawShort]}.${symbol.endsWith('.BO') ? 'BO' : 'NS'}`
+        : symbol;
 
     const json = await fetchYahooJson(
-      `/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${yahooRange}`
+      `/v8/finance/chart/${encodeURIComponent(aliasedSymbol)}?interval=${interval}&range=${yahooRange}`
     );
     const result = json?.chart?.result?.[0];
     if (!result?.meta) {
-      res.status(404).json({ error: `No live market data found for ${symbol}` });
-      return;
+      throw new Error('No Yahoo chart result');
     }
 
     const meta = result.meta;
@@ -718,6 +940,9 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
     }
 
     candles.sort((a, b) => a.time - b.time);
+    if (candles.length === 0) {
+      throw new Error('Empty candles from Yahoo');
+    }
 
     const price = Number(meta.regularMarketPrice ?? candles[candles.length - 1]?.close ?? 0);
     const previousClose = Number(meta.chartPreviousClose ?? meta.previousClose ?? price);
@@ -730,7 +955,6 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
     const sma20 = computeSMA(closeArr, 20);
     const ema50 = computeEMA(closeArr, 50);
 
-    // Volume Weighted Average Price from candles
     let pvSum = 0;
     let vSum = 0;
     for (const c of candles) {
@@ -741,8 +965,8 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
     const vwap = vSum > 0 ? Number((pvSum / vSum).toFixed(2)) : null;
 
     const quote: LiveQuote = {
-      symbol: meta.symbol || symbol,
-      shortSymbol: toShortSymbol(meta.symbol || symbol),
+      symbol,
+      shortSymbol: toShortSymbol(symbol),
       name: meta.longName || meta.shortName || toShortSymbol(symbol),
       exchange: parseExchange(symbol),
       sector: SECTOR_MAP[symbol] || 'Indian Equity',
@@ -788,6 +1012,16 @@ app.get('/api/market/chart/:symbol', async (req, res) => {
     setCached(cacheKey, payload, range === '1d' ? 3000 : 15000);
     res.json(payload);
   } catch {
+    try {
+      const mcPayload = await fetchMoneyControlChartFallback(symbol, range, interval);
+      if (mcPayload) {
+        setCached(cacheKey, mcPayload, range === '1d' ? 3000 : 15000);
+        res.json(mcPayload);
+        return;
+      }
+    } catch {
+      // Fall through to 502
+    }
     res.status(502).json({ error: 'Unable to fetch chart data for symbol.' });
   }
 });

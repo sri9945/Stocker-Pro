@@ -4,7 +4,10 @@ import {
   ArrowUpRight,
   ChevronRight,
   ExternalLink,
+  Plus,
   Search,
+  Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -46,6 +49,11 @@ interface HomeViewProps {
   moversLoading: boolean;
   quotesMap: Record<string, LiveQuote>;
   watchlists: WatchlistDoc[];
+  activeWatchlistId: string;
+  onSelectWatchlist: (id: string) => void;
+  onCreateWatchlist: (name: string) => Promise<void>;
+  onDeleteWatchlist: (id: string) => Promise<void>;
+  onToggleWatchlistSymbol: (symbol: string) => Promise<void>;
   holdings: HoldingDoc[];
   account: UserAccountDoc | null;
   liveNetWorth: number;
@@ -54,7 +62,7 @@ interface HomeViewProps {
   isSignedIn: boolean;
   onSignIn: () => void;
   onSelectStock: (symbol: string, side?: OrderSide, orderType?: OrderType) => void;
-  onNavigate: (tab: 'home' | 'terminal' | 'explore' | 'portfolio' | 'orders' | 'leaderboard') => void;
+  onNavigate: (tab: 'home' | 'terminal' | 'explore' | 'portfolio' | 'orders') => void;
   onOpenSentiment: () => void;
 }
 
@@ -133,6 +141,11 @@ export function HomeView({
   moversLoading,
   quotesMap,
   watchlists,
+  activeWatchlistId,
+  onSelectWatchlist,
+  onCreateWatchlist,
+  onDeleteWatchlist,
+  onToggleWatchlistSymbol,
   holdings,
   account,
   liveNetWorth,
@@ -148,6 +161,15 @@ export function HomeView({
   const [searchTerm, setSearchTerm] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
   const [searching, setSearching] = useState(false);
+  const [creatingWatchlist, setCreatingWatchlist] = useState(false);
+  const [newWatchlistName, setNewWatchlistName] = useState('');
+
+  const activeWatchlist =
+    watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0];
+  const activeWatchlistSet = useMemo(
+    () => new Set(activeWatchlist?.symbols ?? []),
+    [activeWatchlist]
+  );
 
   useEffect(() => {
     const trimmed = searchTerm.trim();
@@ -207,8 +229,8 @@ export function HomeView({
         ? mergeLive(movers.mostActive)
         : [...allBase].sort((a, b) => b.volume - a.volume).slice(0, 10);
 
-    const primaryWatchlist = watchlists[0]?.symbols ?? [];
-    const watchlistQuotes = primaryWatchlist
+    const currentWatchlistSymbols = activeWatchlist?.symbols ?? [];
+    const watchlistQuotes = currentWatchlistSymbols
       .map((sym) => quotesMap[sym])
       .filter((q): q is LiveQuote => Boolean(q));
 
@@ -217,7 +239,7 @@ export function HomeView({
       .filter((q): q is LiveQuote => Boolean(q));
 
     return { gainers, losers, active, watchlistQuotes, holdingQuotes };
-  }, [movers, quotesMap, watchlists, holdings]);
+  }, [movers, quotesMap, activeWatchlist, holdings]);
 
   const activeRows = useMemo(() => {
     switch (boardTab) {
@@ -228,7 +250,7 @@ export function HomeView({
       case 'active':
         return liveMovers.active.slice(0, 10);
       case 'watchlist':
-        return liveMovers.watchlistQuotes.slice(0, 12);
+        return liveMovers.watchlistQuotes.slice(0, 20);
       case 'holdings':
         return liveMovers.holdingQuotes;
     }
@@ -591,7 +613,10 @@ export function HomeView({
                   { id: 'gainers', label: 'Top Gainers' },
                   { id: 'losers', label: 'Top Losers' },
                   { id: 'active', label: 'Most Active' },
-                  { id: 'watchlist', label: 'Watchlist' },
+                  {
+                    id: 'watchlist',
+                    label: `Watchlist (${activeWatchlist?.symbols.length ?? 0})`,
+                  },
                   {
                     id: 'holdings',
                     label: holdings.length > 0 ? `Holdings (${holdings.length})` : 'Holdings',
@@ -627,15 +652,101 @@ export function HomeView({
             </button>
           </div>
 
+          {boardTab === 'watchlist' && (
+            <div className="px-4 py-2.5 border-b border-[#231F35] bg-[#100E19] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {watchlists.map((wl) => {
+                    const active = wl.id === activeWatchlist?.id;
+                    return (
+                      <button
+                        key={wl.id}
+                        type="button"
+                        onClick={() => onSelectWatchlist(wl.id)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer border ${
+                          active
+                            ? 'bg-[#8B6CF6]/20 border-[#8B6CF6]/55 text-[#E4DCFF]'
+                            : 'bg-[#0B0A12] border-[#231F35] text-[#8B84A3] hover:text-[#F3F2F8]'
+                        }`}
+                      >
+                        {wl.name} ({wl.symbols.length})
+                      </button>
+                    );
+                  })}
+                  {watchlists.length < 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setCreatingWatchlist((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#00D09C]/12 hover:bg-[#00D09C]/22 border border-[#00D09C]/35 text-[11px] font-semibold text-[#00D09C] cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      New Watchlist
+                    </button>
+                  )}
+                </div>
+
+                {watchlists.length > 1 && activeWatchlist && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteWatchlist(activeWatchlist.id)}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#766F8E] hover:text-[#EB5B6F] cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Delete {activeWatchlist.name}
+                  </button>
+                )}
+              </div>
+
+              {creatingWatchlist && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const clean = newWatchlistName.trim();
+                    if (!clean) return;
+                    await onCreateWatchlist(clean);
+                    setNewWatchlistName('');
+                    setCreatingWatchlist(false);
+                  }}
+                  className="flex flex-wrap items-center gap-2 pt-1"
+                >
+                  <input
+                    type="text"
+                    maxLength={40}
+                    autoFocus
+                    value={newWatchlistName}
+                    onChange={(e) => setNewWatchlistName(e.target.value)}
+                    placeholder="Enter new watchlist name (e.g. Banks, Defence)..."
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded bg-[#0B0A12] border border-[#2A2540] text-xs text-[#F3F2F8] focus:outline-none focus:border-[#8B6CF6]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded bg-[#8B6CF6] hover:bg-[#7A5AF0] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Create
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingWatchlist(false)}
+                    className="px-2.5 py-1.5 rounded text-xs text-[#8B84A3] hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
           {moversLoading && activeRows.length === 0 ? (
             <div className="p-8 text-center text-xs text-[#8B84A3]">
               Fetching live NSE & BSE movers...
             </div>
           ) : activeRows.length === 0 ? (
-            <div className="p-10 text-center space-y-2">
+            <div className="p-10 text-center space-y-2.5">
               <div className="text-xs text-[#8B84A3]">
                 {boardTab === 'holdings'
                   ? 'You have no open holdings yet. Pick any stock to place your first virtual order.'
+                  : boardTab === 'watchlist'
+                  ? `Watchlist "${activeWatchlist?.name ?? 'Watchlist'}" has no pinned stocks yet. Click ☆ on any stock row or pick below:`
                   : 'Waiting for live market ticks...'}
               </div>
               {boardTab === 'holdings' && (
@@ -646,6 +757,21 @@ export function HomeView({
                 >
                   Browse Top Gainers
                 </button>
+              )}
+              {boardTab === 'watchlist' && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {POPULAR_QUICK_PICKS.slice(0, 5).map((p) => (
+                    <button
+                      key={p.symbol}
+                      type="button"
+                      onClick={() => onToggleWatchlistSymbol(p.symbol)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1A162B] hover:bg-[#8B6CF6]/25 border border-[#2C2547] text-[11px] text-[#DDD6FE] cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           ) : (
@@ -708,6 +834,24 @@ export function HomeView({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onToggleWatchlistSymbol(q.symbol)}
+                              title={
+                                activeWatchlistSet.has(q.symbol)
+                                  ? `Remove from ${activeWatchlist?.name ?? 'Watchlist'}`
+                                  : `Add to ${activeWatchlist?.name ?? 'Watchlist'}`
+                              }
+                              className="p-1.5 rounded hover:bg-white/[0.06] text-[#8B84A3] hover:text-[#F3F2F8] transition-colors cursor-pointer"
+                            >
+                              <Star
+                                className={`w-3.5 h-3.5 ${
+                                  activeWatchlistSet.has(q.symbol)
+                                    ? 'fill-[#00D09C] text-[#00D09C]'
+                                    : ''
+                                }`}
+                              />
+                            </button>
                             <button
                               type="button"
                               onClick={() => onSelectStock(q.symbol, 'BUY', 'MARKET')}

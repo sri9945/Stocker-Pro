@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   HoldingDoc,
+  LeaderboardEntryDoc,
   LiveQuote,
   OrderDoc,
   OrderSide,
@@ -25,11 +26,17 @@ import {
   INITIAL_VIRTUAL_CAPITAL,
 } from '../lib/formatters';
 
+export type PortfolioLedgerTab = 'holdings' | 'closed' | 'risk' | 'leaderboard';
+
 interface PortfolioViewProps {
   account: UserAccountDoc | null;
   holdings: HoldingDoc[];
   orders: OrderDoc[];
   quotesMap: Record<string, LiveQuote>;
+  leaderboardEntries?: LeaderboardEntryDoc[];
+  currentUid?: string;
+  requestedLedgerTab?: PortfolioLedgerTab | null;
+  onRequestedLedgerTabHandled?: () => void;
   isAuthenticated: boolean;
   onSignIn: () => void;
   onSelectStock: (symbol: string, side?: OrderSide, orderType?: OrderType) => void;
@@ -38,7 +45,7 @@ interface PortfolioViewProps {
   onNavigateHome?: () => void;
 }
 
-type LedgerTab = 'holdings' | 'closed' | 'risk';
+type LedgerTab = PortfolioLedgerTab;
 type HoldingFilter = 'ALL' | 'CNC' | 'MIS' | 'GAINERS' | 'LOSERS';
 type HoldingSort = 'value' | 'pnl' | 'pnlPct' | 'dayPnl' | 'name';
 type ChartMode = 'equity' | 'pnlBars';
@@ -80,6 +87,10 @@ export function PortfolioView({
   holdings,
   orders,
   quotesMap,
+  leaderboardEntries = [],
+  currentUid,
+  requestedLedgerTab = null,
+  onRequestedLedgerTabHandled,
   isAuthenticated,
   onSignIn,
   onSelectStock,
@@ -96,6 +107,13 @@ export function PortfolioView({
   const [chartMode, setChartMode] = useState<ChartMode>('equity');
   const [allocationMode, setAllocationMode] = useState<AllocationMode>('stock');
   const [hoveredSlice, setHoveredSlice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (requestedLedgerTab) {
+      setLedgerTab(requestedLedgerTab);
+      onRequestedLedgerTabHandled?.();
+    }
+  }, [requestedLedgerTab, onRequestedLedgerTabHandled]);
 
   const metrics = useMemo(() => {
     let invested = 0;
@@ -701,15 +719,16 @@ export function PortfolioView({
             )}
           </div>
 
-          {/* Tabbed Ledger: Active Holdings | Closed Trades | Risk & Charges */}
+          {/* Tabbed Ledger: Active Holdings | Closed Trades | Risk & Charges | Leaderboard */}
           <div className="terminal-pane rounded-lg overflow-hidden">
             <div className="px-4 border-b border-[#231F35] bg-[#0D0B14] flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-5">
+              <div className="flex items-center gap-5 overflow-x-auto">
                 {(
                   [
                     { id: 'holdings', label: `Active Holdings (${metrics.enriched.length})` },
                     { id: 'closed', label: `Closed Trades (${metrics.closedTrades.length})` },
                     { id: 'risk', label: 'Risk & Charges' },
+                    { id: 'leaderboard', label: 'Leaderboard' },
                   ] as Array<{ id: LedgerTab; label: string }>
                 ).map((tab) => {
                   const active = ledgerTab === tab.id;
@@ -718,7 +737,7 @@ export function PortfolioView({
                       key={tab.id}
                       type="button"
                       onClick={() => setLedgerTab(tab.id)}
-                      className={`relative py-3 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      className={`relative py-3 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                         active ? 'text-[#F3F2F8]' : 'text-[#766F8E] hover:text-[#C8C3DA]'
                       }`}
                     >
@@ -1053,6 +1072,73 @@ export function PortfolioView({
                     <span>All open holdings currently have an active Stop-Loss order armed.</span>
                   </div>
                 ) : null}
+              </div>
+            )}
+
+            {ledgerTab === 'leaderboard' && (
+              <div>
+                {leaderboardEntries.length === 0 ? (
+                  <div className="p-10 text-center text-xs text-[#8B84A3]">
+                    Place your first trade to rank on the StockerPro leaderboard.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#231F35] text-[11px] text-[#6B6582] font-medium bg-[#0D0B14]">
+                          <th className="py-2.5 px-4">Rank</th>
+                          <th className="py-2.5 px-4">Trader</th>
+                          <th className="py-2.5 px-4 text-right">Net Worth</th>
+                          <th className="py-2.5 px-4 text-right">Return</th>
+                          <th className="py-2.5 px-4 text-right">Trades</th>
+                          <th className="py-2.5 px-4 text-right">Win Rate</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1A1727] text-xs font-mono-num">
+                        {leaderboardEntries.map((entry, idx) => {
+                          const isMe = entry.userId === currentUid;
+                          const pos = entry.returnPercent >= 0;
+                          return (
+                            <tr
+                              key={entry.id}
+                              className={
+                                isMe
+                                  ? 'bg-[#8B6CF6]/12'
+                                  : 'hover:bg-white/[0.025] transition-colors'
+                              }
+                            >
+                              <td className="py-2.5 px-4 font-semibold text-[#C4B5FD]">#{idx + 1}</td>
+                              <td className="py-2.5 px-4 font-sans">
+                                <span className="font-semibold text-[#F3F2F8]">
+                                  {entry.displayName}
+                                </span>
+                                {isMe && (
+                                  <span className="ml-2 text-[11px] text-[#00D09C]">(You)</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-semibold text-[#F3F2F8]">
+                                {formatINR(entry.netWorth)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-4 text-right font-semibold ${
+                                  pos ? 'text-[#00D09C]' : 'text-[#EB5B6F]'
+                                }`}
+                              >
+                                {formatPercent(entry.returnPercent)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-[#8B84A3]">
+                                {entry.totalTrades}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-[#8B84A3]">
+                                {entry.winRate.toFixed(1)}%
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             )}
           </div>

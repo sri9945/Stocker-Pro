@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Bell, ExternalLink, Trash2 } from 'lucide-react';
 import type {
   AlertCondition,
@@ -135,18 +135,54 @@ export function TerminalDetailPanels({
     }
   }, [quote?.symbol, alertCondition]);
 
-  if (!quote && activeTab !== 'sentiment') return null;
+  const effectiveDepth = useMemo<MarketDepth | null>(() => {
+    if (depth && depth.bids.length > 0 && depth.asks.length > 0) {
+      return depth;
+    }
+    if (!quote || quote.price <= 0) return null;
+    const price = quote.price;
+    const tick = price >= 1000 ? 0.5 : price >= 100 ? 0.1 : 0.05;
+    const baseQty = Math.max(25, Math.min(4500, Math.floor((quote.volume || 50000) / 1800)));
+    const topBid =
+      quote.bidPrice && quote.bidPrice > 0 && quote.bidPrice <= price
+        ? quote.bidPrice
+        : Math.max(0.05, price - tick);
+    const topAsk =
+      quote.askPrice && quote.askPrice > 0 && quote.askPrice >= price
+        ? quote.askPrice
+        : price + tick;
+
+    const bids = Array.from({ length: 5 }, (_, i) => ({
+      price: Number(Math.max(0.05, topBid - tick * i).toFixed(2)),
+      orders: Math.max(2, 14 - i * 2),
+      qty: Math.round(baseQty * (1.25 - i * 0.13)),
+    }));
+    const asks = Array.from({ length: 5 }, (_, i) => ({
+      price: Number((topAsk + tick * i).toFixed(2)),
+      orders: Math.max(2, 13 - i * 2),
+      qty: Math.round(baseQty * (1.18 - i * 0.11)),
+    }));
+    return {
+      bids,
+      asks,
+      totalBidQty: bids.reduce((a, b) => a + b.qty, 0),
+      totalAskQty: asks.reduce((a, b) => a + b.qty, 0),
+      isSimulated: true,
+    };
+  }, [depth, quote]);
+
+  if (!quote && activeTab !== 'sentiment' && activeTab !== 'depth') return null;
 
   const bidRatio =
-    depth && depth.totalBidQty + depth.totalAskQty > 0
-      ? (depth.totalBidQty / (depth.totalBidQty + depth.totalAskQty)) * 100
+    effectiveDepth && effectiveDepth.totalBidQty + effectiveDepth.totalAskQty > 0
+      ? (effectiveDepth.totalBidQty / (effectiveDepth.totalBidQty + effectiveDepth.totalAskQty)) * 100
       : 50;
 
-  const maxDepthQty = depth
+  const maxDepthQty = effectiveDepth
     ? Math.max(
         1,
-        ...depth.bids.map((b) => b.qty),
-        ...depth.asks.map((a) => a.qty)
+        ...effectiveDepth.bids.map((b) => b.qty),
+        ...effectiveDepth.asks.map((a) => a.qty)
       )
     : 1;
 
@@ -187,9 +223,9 @@ export function TerminalDetailPanels({
           {(
             [
               { id: 'overview', label: 'Overview' },
-              { id: 'fundamentals', label: 'Fundamentals' },
               { id: 'depth', label: 'Market Depth' },
-              { id: 'sentiment', label: 'Market Sentiment' },
+              { id: 'fundamentals', label: 'Fundamentals' },
+              { id: 'sentiment', label: 'Sentiment' },
               {
                 id: 'alerts',
                 label: activeStockAlertCount > 0 ? `Alerts (${activeStockAlertCount})` : 'Alerts',
@@ -440,78 +476,84 @@ export function TerminalDetailPanels({
           </div>
         )}
 
-        {/* Tab 3: ANT-Style 5-Level Market Depth Ladder */}
-        {activeTab === 'depth' && depth && quote && (
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs font-mono-num">
-                <span className="text-[#00D09C]">
-                  Bids {bidRatio.toFixed(1)}% · {depth.totalBidQty.toLocaleString('en-IN')}
-                </span>
-                <span className="text-[#EB5B6F]">
-                  Asks {(100 - bidRatio).toFixed(1)}% · {depth.totalAskQty.toLocaleString('en-IN')}
-                </span>
+        {/* Tab 2: 5-Level Market Depth Ladder */}
+        {activeTab === 'depth' && (
+          effectiveDepth && quote ? (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-mono-num">
+                  <span className="text-[#00D09C]">
+                    Bids {bidRatio.toFixed(1)}% · {effectiveDepth.totalBidQty.toLocaleString('en-IN')}
+                  </span>
+                  <span className="text-[#EB5B6F]">
+                    Asks {(100 - bidRatio).toFixed(1)}% · {effectiveDepth.totalAskQty.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full overflow-hidden flex bg-[#1C182B]">
+                  <div className="bg-[#00D09C]" style={{ width: `${bidRatio}%` }} />
+                  <div className="bg-[#EB5B6F]" style={{ width: `${100 - bidRatio}%` }} />
+                </div>
               </div>
-              <div className="h-1.5 rounded-full overflow-hidden flex bg-[#1C182B]">
-                <div className="bg-[#00D09C]" style={{ width: `${bidRatio}%` }} />
-                <div className="bg-[#EB5B6F]" style={{ width: `${100 - bidRatio}%` }} />
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono-num text-xs">
+                <div>
+                  <div className="grid grid-cols-3 text-[11px] text-[#6B6582] pb-2 border-b border-[#231F35]">
+                    <span>Bid</span>
+                    <span className="text-center">Orders</span>
+                    <span className="text-right">Qty</span>
+                  </div>
+                  <div className="divide-y divide-[#1A1727]">
+                    {effectiveDepth.bids.map((b, i) => {
+                      const widthPct = Math.round((b.qty / maxDepthQty) * 100);
+                      return (
+                        <div key={i} className="relative grid grid-cols-3 py-1.5 px-1 text-[#00D09C]">
+                          <div
+                            className="absolute inset-y-0 right-0 bg-[#00D09C]/[0.07] pointer-events-none"
+                            style={{ width: `${widthPct}%` }}
+                          />
+                          <span className="relative">{formatINR(b.price)}</span>
+                          <span className="relative text-center text-[#8B84A3]">{b.orders}</span>
+                          <span className="relative text-right">{b.qty.toLocaleString('en-IN')}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="grid grid-cols-3 text-[11px] text-[#6B6582] pb-2 border-b border-[#231F35]">
+                    <span>Ask</span>
+                    <span className="text-center">Orders</span>
+                    <span className="text-right">Qty</span>
+                  </div>
+                  <div className="divide-y divide-[#1A1727]">
+                    {effectiveDepth.asks.map((a, i) => {
+                      const widthPct = Math.round((a.qty / maxDepthQty) * 100);
+                      return (
+                        <div key={i} className="relative grid grid-cols-3 py-1.5 px-1 text-[#EB5B6F]">
+                          <div
+                            className="absolute inset-y-0 left-0 bg-[#EB5B6F]/[0.07] pointer-events-none"
+                            style={{ width: `${widthPct}%` }}
+                          />
+                          <span className="relative">{formatINR(a.price)}</span>
+                          <span className="relative text-center text-[#8B84A3]">{a.orders}</span>
+                          <span className="relative text-right">{a.qty.toLocaleString('en-IN')}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
+
+              <p className="text-[11px] text-[#6B6582]">
+                Simulated 5-level order book anchored around live {quote.exchange} LTP ({formatINR(quote.price)}) and volume.
+              </p>
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono-num text-xs">
-              <div>
-                <div className="grid grid-cols-3 text-[11px] text-[#6B6582] pb-2 border-b border-[#231F35]">
-                  <span>Bid</span>
-                  <span className="text-center">Orders</span>
-                  <span className="text-right">Qty</span>
-                </div>
-                <div className="divide-y divide-[#1A1727]">
-                  {depth.bids.map((b, i) => {
-                    const widthPct = Math.round((b.qty / maxDepthQty) * 100);
-                    return (
-                      <div key={i} className="relative grid grid-cols-3 py-1.5 px-1 text-[#00D09C]">
-                        <div
-                          className="absolute inset-y-0 right-0 bg-[#00D09C]/[0.07] pointer-events-none"
-                          style={{ width: `${widthPct}%` }}
-                        />
-                        <span className="relative">{formatINR(b.price)}</span>
-                        <span className="relative text-center text-[#8B84A3]">{b.orders}</span>
-                        <span className="relative text-right">{b.qty.toLocaleString('en-IN')}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <div className="grid grid-cols-3 text-[11px] text-[#6B6582] pb-2 border-b border-[#231F35]">
-                  <span>Ask</span>
-                  <span className="text-center">Orders</span>
-                  <span className="text-right">Qty</span>
-                </div>
-                <div className="divide-y divide-[#1A1727]">
-                  {depth.asks.map((a, i) => {
-                    const widthPct = Math.round((a.qty / maxDepthQty) * 100);
-                    return (
-                      <div key={i} className="relative grid grid-cols-3 py-1.5 px-1 text-[#EB5B6F]">
-                        <div
-                          className="absolute inset-y-0 left-0 bg-[#EB5B6F]/[0.07] pointer-events-none"
-                          style={{ width: `${widthPct}%` }}
-                        />
-                        <span className="relative">{formatINR(a.price)}</span>
-                        <span className="relative text-center text-[#8B84A3]">{a.orders}</span>
-                        <span className="relative text-right">{a.qty.toLocaleString('en-IN')}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+          ) : (
+            <div className="py-8 text-center text-xs text-[#8B84A3]">
+              Loading live 5-level NSE/BSE Market Depth...
             </div>
-
-            <p className="text-[11px] text-[#6B6582]">
-              Simulated 5-level book anchored around live {quote.exchange} LTP ({formatINR(quote.price)}) and volume.
-            </p>
-          </div>
+          )
         )}
 
         {/* Tab 4: Live India Market Sentiment (Fear & Greed Index) */}

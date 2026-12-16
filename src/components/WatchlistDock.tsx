@@ -65,6 +65,7 @@ export function WatchlistDock({
   const [searching, setSearching] = useState(false);
   const [creatingList, setCreatingList] = useState(false);
   const [newListName, setNewListName] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
 
   const activeWatchlist =
     watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0];
@@ -107,8 +108,17 @@ export function WatchlistDock({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newListName.trim()) return;
-    await onCreateWatchlist(newListName.trim());
+    const clean = newListName.trim();
+    if (!clean) {
+      setCreateError('Enter a watchlist name.');
+      return;
+    }
+    if (watchlists.some((w) => w.name.toLowerCase() === clean.toLowerCase())) {
+      setCreateError('A watchlist with that name already exists.');
+      return;
+    }
+    setCreateError(null);
+    await onCreateWatchlist(clean);
     setNewListName('');
     setCreatingList(false);
   };
@@ -135,7 +145,7 @@ export function WatchlistDock({
                 setSearchResults([]);
               }
             }}
-            placeholder="Search NSE / BSE (press /)"
+            placeholder="Search NSE / BSE to add (press /)"
             aria-label="Search NSE and BSE stocks"
             className="w-full pl-8 pr-7 py-2 rounded-md bg-[#0B0A12] border border-[#262138] text-xs text-[#F3F2F8] placeholder:text-[#6B6582] focus:outline-none focus:border-[#8B6CF6]"
           />
@@ -166,45 +176,45 @@ export function WatchlistDock({
             ) : (
               <>
                 {searchResults.map((item) => {
-                const alreadyAdded = symbols.includes(item.symbol);
-                return (
-                  <div
-                    key={item.symbol}
-                    className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-white/[0.04] transition-colors"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectStock(item.symbol);
-                        setSearchTerm('');
-                        setSearchResults([]);
-                      }}
-                      className="text-left min-w-0 flex-1 cursor-pointer"
+                  const alreadyAdded = symbols.includes(item.symbol);
+                  return (
+                    <div
+                      key={item.symbol}
+                      className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-white/[0.04] transition-colors"
                     >
-                      <div className="text-xs font-semibold text-[#F3F2F8] truncate">
-                        {item.shortSymbol}
-                      </div>
-                      <div className="text-[11px] text-[#8B84A3] truncate">
-                        {item.exchange} · {item.name}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={alreadyAdded}
-                      onClick={async () => {
-                        await onAddSymbol(item.symbol);
-                        onSelectStock(item.symbol);
-                      }}
-                      className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                        alreadyAdded
-                          ? 'text-[#00D09C] bg-[#00D09C]/10 cursor-default'
-                          : 'bg-[#8B6CF6]/20 hover:bg-[#8B6CF6] text-[#C4B5FD] hover:text-white'
-                      }`}
-                    >
-                      {alreadyAdded ? 'Pinned' : '+ Add'}
-                    </button>
-                  </div>
-                );
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectStock(item.symbol);
+                          setSearchTerm('');
+                          setSearchResults([]);
+                        }}
+                        className="text-left min-w-0 flex-1 cursor-pointer"
+                      >
+                        <div className="text-xs font-semibold text-[#F3F2F8] truncate">
+                          {item.shortSymbol}
+                        </div>
+                        <div className="text-[11px] text-[#8B84A3] truncate">
+                          {item.exchange} · {item.name}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={alreadyAdded}
+                        onClick={async () => {
+                          await onAddSymbol(item.symbol);
+                          onSelectStock(item.symbol);
+                        }}
+                        className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                          alreadyAdded
+                            ? 'text-[#00D09C] bg-[#00D09C]/10 cursor-default'
+                            : 'bg-[#8B6CF6]/20 hover:bg-[#8B6CF6] text-[#C4B5FD] hover:text-white'
+                        }`}
+                      >
+                        {alreadyAdded ? 'Pinned' : '+ Add'}
+                      </button>
+                    </div>
+                  );
                 })}
                 {searching && (
                   <div className="px-3 py-1.5 text-[10px] text-[#766F8E]">
@@ -217,9 +227,9 @@ export function WatchlistDock({
         )}
       </div>
 
-      {/* Flat Underline Multi-Watchlist Switcher */}
-      <div className="px-3 border-b border-[#231F35] flex items-center justify-between gap-1">
-        <div className="flex items-center gap-4 overflow-x-auto">
+      {/* Flat Underline Multi-Watchlist Switcher + Create Button */}
+      <div className="px-3 border-b border-[#231F35] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-3.5 overflow-x-auto min-w-0">
           {watchlists.map((wl) => {
             const active = wl.id === activeWatchlist?.id;
             return (
@@ -239,14 +249,18 @@ export function WatchlistDock({
             );
           })}
         </div>
-        {isAuthenticated && watchlists.length < 10 && (
+        {watchlists.length < 10 && (
           <button
             type="button"
-            onClick={() => setCreatingList((v) => !v)}
-            title="New Watchlist"
-            className="p-1 rounded text-[#8B84A3] hover:text-[#F3F2F8] hover:bg-white/[0.05] shrink-0 cursor-pointer"
+            onClick={() => {
+              setCreatingList((v) => !v);
+              setCreateError(null);
+            }}
+            title="Create new watchlist"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A162B] hover:bg-[#241E3B] border border-[#2D2647] text-[11px] font-medium text-[#C4B5FD] hover:text-white shrink-0 cursor-pointer transition-colors"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3 h-3" />
+            <span>New</span>
           </button>
         )}
       </div>
@@ -254,30 +268,50 @@ export function WatchlistDock({
       {creatingList && (
         <form
           onSubmit={handleCreateSubmit}
-          className="px-3 py-2 border-b border-[#231F35] flex items-center gap-1.5 bg-[#0D0B14]"
+          className="px-3 py-2.5 border-b border-[#231F35] space-y-1.5 bg-[#0D0B14]"
         >
-          <input
-            type="text"
-            maxLength={40}
-            value={newListName}
-            onChange={(e) => setNewListName(e.target.value)}
-            placeholder="List name..."
-            className="flex-1 min-w-0 px-2.5 py-1 rounded bg-[#151222] border border-[#2A2540] text-xs text-[#F3F2F8] focus:outline-none focus:border-[#8B6CF6]"
-          />
-          <button
-            type="submit"
-            className="px-2.5 py-1 rounded bg-[#8B6CF6] hover:bg-[#7A5AF0] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
-          >
-            Save
-          </button>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              maxLength={40}
+              autoFocus
+              value={newListName}
+              onChange={(e) => {
+                setNewListName(e.target.value);
+                if (createError) setCreateError(null);
+              }}
+              placeholder="Watchlist name (e.g. Defence)..."
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-[#151222] border border-[#2A2540] text-xs text-[#F3F2F8] focus:outline-none focus:border-[#8B6CF6]"
+            />
+            <button
+              type="submit"
+              className="px-2.5 py-1.5 rounded bg-[#8B6CF6] hover:bg-[#7A5AF0] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreatingList(false);
+                setCreateError(null);
+              }}
+              className="p-1.5 rounded text-[#766F8E] hover:text-white cursor-pointer"
+              aria-label="Cancel creating watchlist"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {createError && <div className="text-[11px] text-[#EB5B6F]">{createError}</div>}
         </form>
       )}
 
       {/* High-Density MarketWatch Ticker Rows */}
       <div className="flex-1 overflow-y-auto divide-y divide-[#1A1727]">
         {symbols.length === 0 ? (
-          <div className="p-6 text-center text-xs text-[#8B84A3]">
-            Watchlist is empty. Search above to pin any NSE or BSE stock.
+          <div className="p-6 text-center space-y-2">
+            <div className="text-xs text-[#8B84A3]">
+              Watchlist &ldquo;{activeWatchlist?.name}&rdquo; is empty. Search above or click ☆ on any stock to pin it here.
+            </div>
           </div>
         ) : (
           symbols.map((sym) => {
@@ -349,7 +383,7 @@ export function WatchlistDock({
                     type="button"
                     onClick={() => onRemoveSymbol(sym)}
                     className="w-6 h-6 rounded bg-[#1E1A30] text-[#8B84A3] hover:text-[#EB5B6F] flex items-center justify-center cursor-pointer"
-                    title="Remove"
+                    title="Remove from watchlist"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -386,15 +420,17 @@ export function WatchlistDock({
 
       {/* Footer Strip */}
       <div className="px-3 py-2 border-t border-[#231F35] flex items-center justify-between text-[11px] text-[#6B6582] bg-[#0D0B14]">
-        <span className="font-mono-num">{symbols.length} / 50</span>
-        {isAuthenticated && watchlists.length > 1 && activeWatchlist && (
+        <span className="font-mono-num">
+          {symbols.length} / 50 {!isAuthenticated ? '· Saved locally' : ''}
+        </span>
+        {watchlists.length > 1 && activeWatchlist && (
           <button
             type="button"
             onClick={() => onDeleteWatchlist(activeWatchlist.id)}
             className="inline-flex items-center gap-1 text-[#766F8E] hover:text-[#EB5B6F] transition-colors cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
-            Delete
+            Delete list
           </button>
         )}
       </div>
