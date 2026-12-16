@@ -460,8 +460,26 @@ export default function App() {
     };
   }, [trackedKey]);
 
-  // 4b. High-Frequency 250ms Live Micro-Tick Engine (interpolates smoothly within live NSE bid-ask / 1-tick spread; real exchange LTP resets every ~1.5s and orders ALWAYS fill at realQuotesRef)
+  // 4b. High-Frequency 250ms Live Micro-Tick Engine — strictly active ONLY during live NSE continuous hours (09:15–15:30 IST).
+  // During PRE_OPEN (09:00–09:15 IST) and CLOSED sessions, prices stay anchored to exact exchange LTP with zero synthetic movement.
   useEffect(() => {
+    const isLiveSession = marketStatus?.isOpen === true && marketStatus.session === 'OPEN';
+    if (!isLiveSession) {
+      if (realIndicesRef.current.length > 0) {
+        setIndices(realIndicesRef.current.map((idx) => ({ ...idx, lastTickDirection: 'flat' })));
+      }
+      if (Object.keys(realQuotesRef.current).length > 0) {
+        setQuotesMap((prev) => {
+          const next = { ...prev };
+          for (const [sym, realQ] of Object.entries(realQuotesRef.current)) {
+            next[sym] = { ...realQ, lastTickDirection: 'flat' };
+          }
+          return next;
+        });
+      }
+      return;
+    }
+
     const snapNseTick = (val: number) => Math.round(val * 20) / 20;
 
     const timer = setInterval(() => {
@@ -489,7 +507,8 @@ export default function App() {
             if (candidate === idx.price) return idx;
             const prevClose = anchor.previousClose || anchor.price - anchor.change;
             const change = Number((candidate - prevClose).toFixed(2));
-            const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : anchor.changePercent;
+            const changePercent =
+              prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : anchor.changePercent;
             return {
               ...idx,
               price: candidate,
@@ -563,7 +582,7 @@ export default function App() {
     }, 250);
 
     return () => clearInterval(timer);
-  }, [selectedSymbol]);
+  }, [selectedSymbol, marketStatus?.isOpen, marketStatus?.session]);
 
   // 5. Real-Time OHLCV Chart & Technicals Polling for Selected Stock (0ms instant switch from memory cache)
   useEffect(() => {
